@@ -9,7 +9,7 @@
 3. A 20-second timeout and every audio hiccup paused the whole session (microphone and connection), waiting for someone to tap Resume.
 4. Locking the screen paused the interview, and the provider connection had no plan for long sessions (growing context, a two-hour hard limit).
 
-**After:** a session is built to run unattended for a full interview. It ignores the candidate's own speech, recovers from drops and offline periods without an attempt limit, keeps audio and context across reconnects, restarts the microphone by itself, and keeps running with the screen locked. The automated suite went from 35 to 129 tests, including scripted simulations of drops, stalls, offline periods, renewals and 60-turn conversations.
+**After:** a session is built to run unattended for a full interview. It ignores the candidate's own speech, recovers from drops and offline periods without an attempt limit, keeps audio and context across reconnects, restarts the microphone by itself, and keeps running with the screen locked. The automated suite went from 35 to 135 tests, including scripted simulations of drops, stalls, offline periods, renewals and 60-turn conversations.
 
 **What could not be verified here:** behavior on a physical iPhone (microphone pickup, interruptions, background audio) and live latency against Deepgram. See [Device checks](#device-checks).
 
@@ -89,7 +89,7 @@ Before relying on a different fallback vendor, check `GET https://agent.deepgram
 
 ## Verification
 
-- `swift test`: 129 tests pass (Swift 6.2, Linux and the macOS CI runner). New suites cover `LiveTranscript` (including a 60-turn session), the connection service through a scripted transport (drops, flapping, offline, outage ceiling, replay, stuck sends, missing answers, rate limits, renewals, compatibility fallback, `ForceEndTurn` ordering), Deepgram settings and history planning, prompt construction and sanitizing, storage (migration, dirty tracking, load ordering), and job import (NAT64, hidden content, escaped JSON-LD).
+- `swift test`: 135 tests pass (Swift 6.2, Linux and the macOS CI runner). New suites cover `LiveTranscript` (including a 60-turn session), the connection service through a scripted transport (drops, flapping, offline, outage ceiling, replay, stuck sends, missing answers, rate limits, renewals, compatibility fallback, `ForceEndTurn` ordering), Deepgram settings and history planning, prompt construction and sanitizing, storage (migration, dirty tracking, load ordering), and job import (NAT64, hidden content, escaped JSON-LD).
 - Timing-sensitive tests passed six of six repeated runs on one CPU.
 - App-level code (view model, connection service, storage) typechecked with the Xcode target's isolation settings.
 - iOS simulator build: GitHub CI on this branch passes with no compiler warnings in app code.
@@ -108,7 +108,18 @@ Before relying on a different fallback vendor, check `GET https://agent.deepgram
 | A text-only session backgrounded mid-question lost the question | The automatic background pause keeps it for retry on resume. |
 | Practice mode labeled typed answers as typed questions | The prefix is used in assist mode only. |
 | The stale-audio notice could be hidden by "Reconnected." | It is reported after the reconnected state. |
-| One transient failure switched off the low-latency audio path for the session | The input tap fallback needs two sink-node failures. |
+| One transient failure switched off the low-latency audio path for the session | The input tap fallback needs two failed starts; a sink node that starts but never delivers audio is abandoned at once for that input, and the decision is kept per input so it is not retried with a stall on every unmute. |
+
+## Regression check of the final round
+
+A last adversarial pass over the final-round changes found 8 issues those changes introduced; all are fixed:
+
+- **Answer now** label, availability and action now share one signal (transcript speech, or provider speech while the microphone is still loud), so a stale provider flag cannot make **Answer last question** send the wrong request. A forced end of a turn with no words clears the speaking state.
+- The loud-microphone re-arm of the speech timer is capped at 90 s, so steady room noise cannot keep typed input disabled.
+- Speech after an answer clears its "incomplete" state, so a drop while the candidate reads the answer does not rewrite it under them.
+- Retries repeat the exact hidden request that was interrupted (a **Shorter** request stays a shorter rewrite); retry wording is neutral and mode-aware for practice.
+- A stalled refinement no longer turns into **Answer last question**; a notice says the rewrite is slow and the answer is unchanged.
+- Trimming silence from the replay buffer no longer reports a false audio gap; a real gap is combined with the retry notice instead of replacing it.
 
 ## Device checks
 

@@ -42,16 +42,28 @@ nonisolated enum ManualInputKind: Equatable, Sendable {
 }
 
 /// A turn the connection lost before it was fully answered.
-nonisolated enum InterruptedTurn: Equatable, Sendable {
-    /// No answer text arrived; ask for the answer.
-    case unanswered(String)
-    /// The answer stopped partway; ask for the complete answer again.
-    case cutOff(String)
+nonisolated struct InterruptedTurn: Equatable, Sendable {
+    enum Reason: Equatable, Sendable {
+        /// No answer text arrived; ask for the answer.
+        case unanswered
+        /// The reply stopped partway; ask for the complete reply again.
+        case cutOff
+    }
 
-    var question: String {
-        switch self {
-        case .unanswered(let question), .cutOff(let question): question
-        }
+    let reason: Reason
+    let question: String
+    /// The hidden instruction that opened the turn (a follow-up, a practice
+    /// start, an answer request), so the retry repeats that exact request.
+    let hiddenRequest: String?
+    /// The kind of that hidden instruction.
+    let hiddenKind: ManualInputKind?
+
+    static func unanswered(_ question: String, hiddenRequest: String? = nil, hiddenKind: ManualInputKind? = nil) -> InterruptedTurn {
+        InterruptedTurn(reason: .unanswered, question: question, hiddenRequest: hiddenRequest, hiddenKind: hiddenKind)
+    }
+
+    static func cutOff(_ question: String, hiddenRequest: String? = nil, hiddenKind: ManualInputKind? = nil) -> InterruptedTurn {
+        InterruptedTurn(reason: .cutOff, question: question, hiddenRequest: hiddenRequest, hiddenKind: hiddenKind)
     }
 }
 
@@ -114,6 +126,9 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
     private var turnManualKind: ManualInputKind?
     /// Answer text has started but its completion event has not arrived.
     private var answerIncomplete = false
+    /// The text and kind of a hidden manual input that opened the current turn.
+    private var turnHiddenRequest: String?
+    private var turnHiddenKind: ManualInputKind?
     private var speechStartedAt: Date?
     private var lastTranscriptAt: Date?
     private var pending: Pending?
@@ -187,6 +202,8 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
         beginResponse(at: now, question: question)
         turnTypedQuestion = kind == .question ? text : nil
         turnManualKind = kind
+        turnHiddenRequest = kind.isVisible ? nil : pending?.sent
+        turnHiddenKind = kind.isVisible ? nil : kind
         return update
     }
 
@@ -215,6 +232,9 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
         switch event {
         case .userStartedSpeaking:
             userIsSpeaking = true
+            // Someone is speaking again: the reply on screen is what they have,
+            // and a later drop must not rewrite it under them.
+            if currentAnswerID != nil { answerIncomplete = false }
             speechStartedAt = now
             interruptedTurn = nil
             // Keep the last useful answer visible while new speech arrives.
@@ -254,6 +274,8 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
             beginResponse(at: now, question: question)
             turnTypedQuestion = nil
             turnManualKind = nil
+            turnHiddenRequest = nil
+            turnHiddenKind = nil
             update.historyChanged = true
             update.needsCheckpoint = true
 
@@ -360,8 +382,13 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
     mutating func responseTimedOut() -> Bool {
         isThinking = false
         responseStartedAt = nil
-        return awaitingFirstAnswer
+        // A refinement that stalls leaves the original answer in place; it is
+        // not an unanswered question.
+        return awaitingFirstAnswer && turnManualKind != .followUp
     }
+
+    /// The open manual turn is a refinement of the visible answer.
+    var isAwaitingFollowUp: Bool { awaitingFirstAnswer && turnManualKind == .followUp }
 
     /// Speech began but no transcript followed (noise, a muted mic, a false
     /// start). The provider has no open turn worth waiting for.
@@ -373,11 +400,11 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
     /// A heard question that had no answer, or whose answer stopped partway,
     /// is remembered so the owner can ask for it once on the next connection.
     mutating func connectionInterrupted() {
-        if !turnQuestion.isEmpty, retriedTurn != turnQuestion, !suppressingResponse {
+        if !turnQuestion.isEmpty || turnHiddenRequest != nil, retriedTurn != turnQuestion, !suppressingResponse {
             if awaitingFirstAnswer {
-                interruptedTurn = .unanswered(turnQuestion)
-            } else if currentAnswerID != nil, answerIncomplete {
-                interruptedTurn = .cutOff(turnQuestion)
+                interruptedTurn = .unanswered(turnQuestion, hiddenRequest: turnHiddenRequest, hiddenKind: turnHiddenKind)
+            } else if currentAnswerID != nil, answerIncomplete, !userIsSpeaking {
+                interruptedTurn = .cutOff(turnQuestion, hiddenRequest: turnHiddenRequest, hiddenKind: turnHiddenKind)
             }
         }
         isThinking = false

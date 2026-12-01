@@ -92,13 +92,25 @@ final class AudioCaptureService {
     @ObservationIgnored private var healthySince: ContinuousClock.Instant?
     @ObservationIgnored private var lastDropReport: ContinuousClock.Instant?
     @ObservationIgnored private var tapInstalled = false
-    /// Times the sink node failed to start or never delivered audio while the
-    /// input tap then worked. One failure can be a transient route change, so
-    /// the sink is abandoned (for the tap) only after the second, until the
-    /// next `startCapture()`.
+    /// Sink-node failures on the current input. A start that throws can be a
+    /// transient route change, so it takes two; a sink that starts but never
+    /// delivers audio is decisive. The count is kept per input (not reset on
+    /// every unmute), so a sink proven silent is not retried with a stall
+    /// each time capture starts.
     @ObservationIgnored private var sinkNodeFailures = 0
+    @ObservationIgnored private var sinkNodeFailureInput = ""
     private static let maximumSinkNodeFailures = 2
-    private var sinkNodeUnusable: Bool { sinkNodeFailures >= Self.maximumSinkNodeFailures }
+    private var sinkNodeUnusable: Bool {
+        sinkNodeFailureInput == inputUID && sinkNodeFailures >= Self.maximumSinkNodeFailures
+    }
+
+    private func recordSinkNodeFailure(decisive: Bool) {
+        if sinkNodeFailureInput != inputUID {
+            sinkNodeFailureInput = inputUID
+            sinkNodeFailures = 0
+        }
+        sinkNodeFailures = decisive ? Self.maximumSinkNodeFailures : sinkNodeFailures + 1
+    }
     @ObservationIgnored private var inputUID = ""
     @ObservationIgnored private var captureGeneration = UUID()
     private var wantsCapture = false
@@ -161,7 +173,6 @@ final class AudioCaptureService {
         cancelPendingAttempts()
         restartTimes.removeAll()
         retryAttempt = 0
-        sinkNodeFailures = 0
         do {
             try startEngine()
         } catch {
@@ -240,7 +251,7 @@ final class AudioCaptureService {
             } catch {
                 try startGraph(useSinkNode: false)
                 // The tap works where the sink node did not.
-                sinkNodeFailures += 1
+                recordSinkNodeFailure(decisive: false)
                 return
             }
         }
@@ -326,8 +337,8 @@ final class AudioCaptureService {
                     self.retryAttempt = 0
                 }
                 if processor.timeSinceLastCommit > Self.stallTimeout {
-                    // A sink node that never delivered audio counts toward giving it up.
-                    if self.sinkNode != nil, !processor.hasReceivedAudio { self.sinkNodeFailures += 1 }
+                    // A sink node that never delivered audio is not used again on this input.
+                    if self.sinkNode != nil, !processor.hasReceivedAudio { self.recordSinkNodeFailure(decisive: true) }
                     self.restart(.stalled)
                     return
                 }

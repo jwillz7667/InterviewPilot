@@ -78,28 +78,45 @@ nonisolated struct SentAudioHistory: Equatable, Sendable {
     /// Twenty seconds of 16 kHz mono PCM16.
     static let maximumBytes = 640_000
 
+    private struct Segment: Equatable, Sendable {
+        var bytes: Int
+        let isSpeech: Bool
+    }
+
     private(set) var sinceTurnBoundary = Data()
-    private(set) var containsSpeech = false
-    /// Older audio of the current turn was dropped to stay within the bound.
-    private(set) var trimmed = false
+    private var segments: [Segment] = []
+    /// Audio still held contains speech.
+    var containsSpeech: Bool { segments.contains { $0.isSpeech } }
+    /// Speech of the current turn was dropped to stay within the bound, so a
+    /// replay would miss part of it. Trimming silence does not count.
+    private(set) var trimmedSpeech = false
 
     mutating func append(_ data: Data, isSpeech: Bool = false) {
+        guard !data.isEmpty else { return }
         sinceTurnBoundary.append(data)
-        if isSpeech { containsSpeech = true }
-        let overflow = sinceTurnBoundary.count - Self.maximumBytes
-        if overflow > 0 {
-            // Keep sample alignment when trimming the oldest audio.
-            let trim = overflow + (overflow % 2)
-            sinceTurnBoundary.removeSubrange(sinceTurnBoundary.startIndex..<(sinceTurnBoundary.startIndex + trim))
-            trimmed = true
+        segments.append(Segment(bytes: data.count, isSpeech: isSpeech))
+        var overflow = sinceTurnBoundary.count - Self.maximumBytes
+        guard overflow > 0 else { return }
+        // Keep sample alignment when trimming the oldest audio.
+        overflow += overflow % 2
+        sinceTurnBoundary.removeSubrange(sinceTurnBoundary.startIndex..<(sinceTurnBoundary.startIndex + overflow))
+        while overflow > 0, !segments.isEmpty {
+            if segments[0].isSpeech { trimmedSpeech = true }
+            if segments[0].bytes <= overflow {
+                overflow -= segments[0].bytes
+                segments.removeFirst()
+            } else {
+                segments[0].bytes -= overflow
+                overflow = 0
+            }
         }
     }
 
     /// The provider confirmed a user turn; earlier audio was transcribed.
     mutating func markTurnBoundary() {
         sinceTurnBoundary.removeAll(keepingCapacity: true)
-        containsSpeech = false
-        trimmed = false
+        segments.removeAll(keepingCapacity: true)
+        trimmedSpeech = false
     }
 
     func tail(bytes: Int) -> Data {

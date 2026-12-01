@@ -31,6 +31,9 @@ nonisolated struct AgentServiceTiming: Equatable, Sendable {
     var maximumReplayAge: Duration = .seconds(30)
     /// While offline, still probe this often in case reachability is stale.
     var offlineProbeInterval: Duration = .seconds(10)
+    /// After a forced turn end, a transcript is expected within this time;
+    /// otherwise the turn had no words and the speaking state is cleared.
+    var forcedTurnSettle: Duration = .seconds(3)
     /// Multiplies reconnect delays; tests use a small value.
     var retryDelayScale: Double = 1
 }
@@ -89,6 +92,8 @@ final class DeepgramAgentService {
     private var consecutiveTurnFailures = 0
     private var settingsSent = false
     private var userSpeaking = false
+    /// Counts confirmed user turns, so a forced end can tell whether one followed.
+    private var confirmedUserTurns = 0
     /// No speech has started since the last confirmed turn boundary.
     private var atTurnBoundary = true
     private var responseInProgress = false
@@ -214,11 +219,21 @@ final class DeepgramAgentService {
             guard isCurrent(current), state == .ready else { throw AgentClientError.notReady }
         }
         guard isCurrent(current), state == .ready, let transport else { throw AgentClientError.notReady }
+        let turnsBefore = confirmedUserTurns
         do {
             try await transport.send(.text(DeepgramProtocol.forceEndTurn))
         } catch {
             if isCurrent(current) { connectionFailed(error, transport: transport, generation: current) }
             throw AgentClientError.sendUncertain
+        }
+        // A turn with no words ends without a transcript; do not keep reporting
+        // speech that the provider has closed.
+        let settle = timing.forcedTurnSettle
+        Task { [weak self] in
+            try? await Task.sleep(for: settle)
+            guard let self, self.isCurrent(current), self.confirmedUserTurns == turnsBefore else { return }
+            self.userSpeaking = false
+            self.atTurnBoundary = true
         }
     }
 
@@ -307,6 +322,7 @@ final class DeepgramAgentService {
                 pendingAnswerSince = nil
             case .userTranscript(let transcript):
                 userSpeaking = false
+                confirmedUserTurns &+= 1
                 atTurnBoundary = true
                 responseInProgress = true
                 pendingAnswerSince = .now
@@ -593,7 +609,7 @@ final class DeepgramAgentService {
         // reports the speech it swallowed.
         if state == .ready, !atTurnBoundary || userSpeaking || sentAudio.containsSpeech,
            !sentAudio.sinceTurnBoundary.isEmpty {
-            replayOnReady = (sentAudio.sinceTurnBoundary, now, sentAudio.trimmed)
+            replayOnReady = (sentAudio.sinceTurnBoundary, now, sentAudio.trimmedSpeech)
         }
         sentAudio.markTurnBoundary()
         generation &+= 1 // Invalidates every callback from the retired socket.

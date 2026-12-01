@@ -188,7 +188,7 @@ struct LiveSessionView: View {
                 }
                 if !isPractice {
                     Button { Task { await model.answerNow() } } label: {
-                        Label(model.userIsSpeaking || !model.lastTurnUnanswered ? "Answer now" : "Answer last question",
+                        Label(model.isSpeechInProgress || !model.lastTurnUnanswered ? "Answer now" : "Answer last question",
                               systemImage: "bolt.fill").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)

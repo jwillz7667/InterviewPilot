@@ -83,7 +83,7 @@ final class DeepgramAgentServiceTests: XCTestCase {
         healthyAfter: .milliseconds(200), renewalQuietPeriod: .milliseconds(60), renewalLocalQuietPeriod: .milliseconds(60),
         staleResponseAfter: .milliseconds(300), minimumGapReportInterval: .milliseconds(1),
         maximumOutage: .seconds(60), maximumReplayAge: .seconds(30), offlineProbeInterval: .seconds(30),
-        retryDelayScale: 0.01
+        forcedTurnSettle: .milliseconds(100), retryDelayScale: 0.01
     )
 
     @MainActor
@@ -529,6 +529,33 @@ final class DeepgramAgentServiceTests: XCTestCase {
         let lastReady = harness.log.lastIndex(of: "state:ready") ?? -1
         let lastGap = harness.log.lastIndex(of: "gap") ?? -1
         XCTAssertGreaterThan(lastGap, lastReady, "the gap notice must come after the reconnected state")
+        harness.service.stop()
+    }
+
+    @MainActor
+    func testForcedEndOfAWordlessTurnClearsTheSpeakingState() async throws {
+        let harness = Harness()
+        harness.connect()
+        await waitUntil { harness.service.state == .ready }
+        harness.latest.deliver(#"{"type":"UserStartedSpeaking"}"#) // a cough, no words
+        await waitUntil { harness.service.isUserSpeaking }
+        try await harness.service.forceEndTurn()
+        await waitUntil { !harness.service.isUserSpeaking }
+        harness.service.stop()
+    }
+
+    @MainActor
+    func testForcedEndWithATranscriptKeepsNormalFlow() async throws {
+        let harness = Harness()
+        harness.connect()
+        await waitUntil { harness.service.state == .ready }
+        let transport = harness.latest
+        transport.deliver(#"{"type":"UserStartedSpeaking"}"#)
+        await waitUntil { harness.service.isUserSpeaking }
+        try await harness.service.forceEndTurn()
+        transport.deliver(#"{"type":"ConversationText","role":"user","content":"Why this role?"}"#)
+        await waitUntil { !harness.service.isUserSpeaking }
+        XCTAssertTrue(harness.events.contains(.userTranscript("Why this role?")))
         harness.service.stop()
     }
 }

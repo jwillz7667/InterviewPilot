@@ -345,6 +345,43 @@ extension LiveTranscriptTests {
     }
 }
 
+extension LiveTranscriptTests {
+    func testBargeInMeansTheAnswerIsNotRewrittenAfterADrop() {
+        var transcript = LiveTranscript()
+        questionAndAnswer(&transcript, question: "Tell me about you.", parts: ["I build apps."], finish: false)
+        apply(&transcript, [.userStartedSpeaking]) // the candidate starts reading it aloud
+        transcript.connectionInterrupted()
+        XCTAssertNil(transcript.takeInterruptedTurn())
+    }
+
+    func testCutOffRefinementRepeatsTheSameRequest() {
+        var transcript = LiveTranscript()
+        questionAndAnswer(&transcript, question: "Q?", parts: ["A long answer."])
+        _ = transcript.beginManualInput("rewrite shorter", kind: .followUp, at: tick())
+        apply(&transcript, [.userTranscript("rewrite shorter"), .assistantText("A short")])
+        transcript.connectionInterrupted()
+        XCTAssertEqual(transcript.takeInterruptedTurn(), .cutOff("Q?", hiddenRequest: "rewrite shorter", hiddenKind: .followUp))
+    }
+
+    func testStalledRefinementIsNotAnUnansweredQuestion() {
+        var transcript = LiveTranscript()
+        questionAndAnswer(&transcript, question: "Q?", parts: ["A."])
+        _ = transcript.beginManualInput("rewrite", kind: .followUp, at: tick())
+        XCTAssertTrue(transcript.isAwaitingFollowUp)
+        XCTAssertFalse(transcript.responseTimedOut())
+        XCTAssertEqual(transcript.latestAnswer, "A.")
+    }
+
+    func testInterruptedPracticeStartIsSentAgainAsIs() {
+        var transcript = LiveTranscript()
+        let start = "Start the practice interview with one role-specific question."
+        _ = transcript.beginManualInput(start, kind: .control, at: tick())
+        transcript.connectionInterrupted()
+        XCTAssertEqual(transcript.takeInterruptedTurn(), .unanswered("", hiddenRequest: start, hiddenKind: .control))
+        XCTAssertNil(transcript.takeInterruptedTurn())
+    }
+}
+
 final class ConnectionPolicyTests: XCTestCase {
     func testDelaysGrowToACapAndResetAfterHealth() {
         var policy = ReconnectPolicy()
@@ -376,14 +413,18 @@ final class ConnectionPolicyTests: XCTestCase {
         history.markTurnBoundary()
         XCTAssertTrue(history.sinceTurnBoundary.isEmpty)
         XCTAssertFalse(history.containsSpeech)
+        // Speech early in a long quiet stretch is trimmed away: that is a real gap.
         for byte in 0..<50 { history.append(Data(repeating: UInt8(byte), count: 16_000), isSpeech: byte == 3) }
         XCTAssertEqual(history.sinceTurnBoundary.count, SentAudioHistory.maximumBytes)
         XCTAssertEqual(history.sinceTurnBoundary.last, 49, "the newest audio is kept")
-        XCTAssertTrue(history.trimmed)
-        XCTAssertTrue(history.containsSpeech)
+        XCTAssertTrue(history.trimmedSpeech)
+        XCTAssertFalse(history.containsSpeech, "the only speech was trimmed out")
         XCTAssertEqual(history.tail(bytes: 3).count, 2, "tails stay sample aligned")
         history.markTurnBoundary()
-        XCTAssertFalse(history.trimmed)
-        XCTAssertFalse(history.containsSpeech)
+        XCTAssertFalse(history.trimmedSpeech)
+        // Trimming silence only is not a gap.
+        for byte in 0..<50 { history.append(Data(repeating: UInt8(byte), count: 16_000), isSpeech: byte == 48) }
+        XCTAssertFalse(history.trimmedSpeech)
+        XCTAssertTrue(history.containsSpeech)
     }
 }
