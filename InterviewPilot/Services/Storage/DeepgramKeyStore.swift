@@ -15,6 +15,21 @@ nonisolated enum DeepgramKeyStore {
         }
     }
 
+    // Keychain calls block the calling thread, so UI code uses these async
+    // versions, which run on a background thread.
+
+    static func loadAsync() async throws -> String? {
+        try await Task.detached(priority: .userInitiated) { try load() }.value
+    }
+
+    static func saveAsync(_ rawKey: String) async throws {
+        try await Task.detached(priority: .userInitiated) { try save(rawKey) }.value
+    }
+
+    static func removeAsync() async throws {
+        try await Task.detached(priority: .userInitiated) { try remove() }.value
+    }
+
     static func load() throws -> String? {
         var query = baseQuery
         query[kSecReturnData as String] = true
