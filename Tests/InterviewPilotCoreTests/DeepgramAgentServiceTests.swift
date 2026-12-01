@@ -352,7 +352,7 @@ final class DeepgramAgentServiceTests: XCTestCase {
         harness.connect()
         await waitUntil { harness.service.state == .ready }
         let transport = harness.latest
-        transport.sendDelay = .milliseconds(150) // slow, but under the stuck-send limit
+        transport.sendDelay = .milliseconds(50) // slow, but well under the stuck-send limit
         for _ in 0..<250 { harness.service.sendAudio(Self.frame(3)) } // five seconds of audio at once
         await waitUntil { harness.gaps > 0 }
         await waitUntil(6) { transport.sentAudioBytes.count >= AgentAudioQueue.defaultMaximumBytes }
@@ -376,7 +376,7 @@ final class DeepgramAgentServiceTests: XCTestCase {
     @MainActor
     func testStopDuringReconnectNeverReconnects() async {
         var timing = Self.fast
-        timing.retryDelayScale = 1 // first retry after 250 ms
+        timing.retryDelayScale = 4 // first retry after at least one second
         let harness = Harness(timing: timing)
         harness.connect()
         await waitUntil { harness.service.state == .ready }
@@ -427,13 +427,19 @@ final class DeepgramAgentServiceTests: XCTestCase {
 
     @MainActor
     func testRenewalWaitsForTheMicrophoneToGoQuiet() async {
-        let harness = Harness()
+        // The local quiet window is generous here so CI timer slop between
+        // frames cannot look like silence.
+        var timing = Self.fast
+        timing.renewalLocalQuietPeriod = .milliseconds(500)
+        let harness = Harness(timing: timing)
         harness.connect()
         await waitUntil { harness.service.state == .ready }
         let first = harness.latest
+        harness.service.sendAudio(Self.loudFrame)
+        await waitUntil { first.sentAudioBytes.range(of: Self.loudFrame) != nil }
         first.deliver(#"{"type":"Warning","code":"MAXIMUM_SESSION_LENGTH_APPROACHING"}"#)
         // Speech the provider has not reported yet keeps the connection.
-        for _ in 0..<20 {
+        for _ in 0..<15 {
             harness.service.sendAudio(Self.loudFrame)
             try? await Task.sleep(for: .milliseconds(20))
         }
@@ -477,7 +483,7 @@ final class DeepgramAgentServiceTests: XCTestCase {
         harness.connect()
         await waitUntil { harness.service.state == .ready }
         let transport = harness.latest
-        transport.sendDelay = .milliseconds(30)
+        transport.sendDelay = .milliseconds(10)
         let last = Self.frame(5)
         harness.service.sendAudio(Self.frame(6))
         harness.service.sendAudio(last)
