@@ -38,6 +38,11 @@ private nonisolated struct JobPageResponse: Sendable {
 }
 
 /// All mutable state is confined to queue; delegate callbacks and cancellation hop onto it.
+///
+/// Addresses are checked twice: before connecting (getaddrinfo) and against the
+/// addresses URLSession actually connected to (task metrics), because the name
+/// can resolve differently the second time. The metrics check runs after the
+/// request was sent, so it only stops the content from being used.
 private nonisolated final class JobPageFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let queue = DispatchQueue(label: "InterviewPilot.job-import")
     private var session: URLSession?
@@ -49,6 +54,9 @@ private nonisolated final class JobPageFetch: NSObject, URLSessionDataDelegate, 
     private var deadline: DispatchWorkItem?
     private var complete = false
     private var cancellationRequested = false
+    /// Success waits for both the completion callback and the metrics check.
+    private var completedResponse: JobPageResponse?
+    private var connectedAddressesVerified = false
 
     func fetch(_ url: URL) async throws -> JobPageResponse {
         try await withTaskCancellationHandler {
@@ -114,6 +122,7 @@ private nonisolated final class JobPageFetch: NSObject, URLSessionDataDelegate, 
         session = nil
         let waiter = continuation
         continuation = nil
+        completedResponse = nil
         data.removeAll(keepingCapacity: false)
         waiter?.resume(with: result)
     }
@@ -165,14 +174,45 @@ private nonisolated final class JobPageFetch: NSObject, URLSessionDataDelegate, 
         queue.async {
             guard !self.complete else { return }
             if let error {
-                let failure: Error = (error as? URLError)?.code == .timedOut
-                    ? JobDescriptionImportError.timedOut : JobDescriptionImportError.networkUnavailable
-                self.finish(.failure(failure))
+                self.finish(.failure(Self.importError(for: error)))
             } else if let response = self.response, let url = response.url {
-                self.finish(.success(.init(data: self.data, url: url, charset: response.textEncodingName)))
+                self.completedResponse = .init(data: self.data, url: url, charset: response.textEncodingName)
+                self.finishIfVerified()
             } else {
                 self.finish(.failure(JobDescriptionImportError.unsupportedContent))
             }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        // A proxy resolves the host itself, so its own address says nothing about the target.
+        let addresses = metrics.transactionMetrics.filter { !$0.isProxyConnection }.compactMap(\.remoteAddress)
+        queue.async {
+            guard !self.complete else { return }
+            guard addresses.allSatisfy({ PublicNetworkAddress.isPublic($0) }) else {
+                self.finish(.failure(JobDescriptionImportError.unsafeURL))
+                return
+            }
+            self.connectedAddressesVerified = true
+            self.finishIfVerified()
+        }
+    }
+
+    private func finishIfVerified() {
+        guard connectedAddressesVerified, let completedResponse else { return }
+        finish(.success(completedResponse))
+    }
+
+    private static func importError(for error: Error) -> JobDescriptionImportError {
+        switch (error as? URLError)?.code {
+        case .timedOut?:
+            return .timedOut
+        case .appTransportSecurityRequiresSecureConnection?, .secureConnectionFailed?,
+             .serverCertificateHasBadDate?, .serverCertificateUntrusted?, .serverCertificateHasUnknownRoot?,
+             .serverCertificateNotYetValid?, .clientCertificateRejected?, .clientCertificateRequired?:
+            return .insecureConnection
+        default:
+            return .networkUnavailable
         }
     }
 
@@ -189,11 +229,8 @@ private nonisolated final class JobPageFetch: NSObject, URLSessionDataDelegate, 
             }
             let url: URL
             do {
+                // Always https, so a redirect cannot downgrade to cleartext.
                 url = try JobDescriptionExtractor.validatedURL(from: candidate.absoluteString)
-                // Never downgrade an HTTPS posting to cleartext through a redirect.
-                if response.url?.scheme == "https", url.scheme != "https" {
-                    throw JobDescriptionImportError.unsafeURL
-                }
             } catch {
                 completionHandler(nil)
                 self.finish(.failure(error))
@@ -245,29 +282,14 @@ private nonisolated final class JobPageFetch: NSObject, URLSessionDataDelegate, 
             guard let address = info.ai_addr else { throw JobDescriptionImportError.unsafeURL }
             if info.ai_family == AF_INET {
                 let ipv4 = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee
-                let raw = UInt32(bigEndian: ipv4.sin_addr.s_addr)
-                let a = (raw >> 24) & 255
-                let b = (raw >> 16) & 255
-                let c = (raw >> 8) & 255
-                let privateRange = a == 0 || a == 10 || a == 127 || a >= 224
-                    || (a == 100 && (64...127).contains(b))
-                    || (a == 169 && b == 254)
-                    || (a == 172 && (16...31).contains(b))
-                    || (a == 192 && b == 168)
-                    || (a == 192 && b == 0 && (c == 0 || c == 2))
-                    || (a == 198 && (b == 18 || b == 19))
-                    || (a == 198 && b == 51 && c == 100)
-                    || (a == 203 && b == 0 && c == 113)
-                guard !privateRange else { throw JobDescriptionImportError.unsafeURL }
+                guard PublicNetworkAddress.isPublic(ipv4: UInt32(bigEndian: ipv4.sin_addr.s_addr)) else {
+                    throw JobDescriptionImportError.unsafeURL
+                }
                 found = true
             } else if info.ai_family == AF_INET6 {
                 let ipv6 = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in6.self).pointee
-                let bytes = withUnsafeBytes(of: ipv6.sin6_addr) { Array($0) }
-                let globalUnicast = bytes[0] & 0xe0 == 0x20
-                let documentation = bytes[0...3].elementsEqual([0x20, 0x01, 0x0d, 0xb8])
-                let transition = (bytes[0] == 0x20 && bytes[1] == 0x02)
-                    || bytes[0...3].elementsEqual([0x20, 0x01, 0x00, 0x00])
-                guard globalUnicast && !documentation && !transition else {
+                // Handles NAT64 (64:ff9b::/96) answers on IPv6-only networks.
+                guard PublicNetworkAddress.isPublic(ipv6: withUnsafeBytes(of: ipv6.sin6_addr) { Array($0) }) else {
                     throw JobDescriptionImportError.unsafeURL
                 }
                 found = true

@@ -37,9 +37,25 @@ The new direct path removes these dependencies rather than deploying them to ano
 
 References: [message flow](https://developers.deepgram.com/docs/voice-agent-message-flow), [models](https://developers.deepgram.com/docs/voice-agent-llm-models), [context](https://developers.deepgram.com/docs/voice-agent-conversation-context), [ConversationText](https://developers.deepgram.com/docs/voice-agent-conversation-text), [keepalive](https://developers.deepgram.com/docs/agent-keep-alive).
 
+## Long-session and multi-turn safeguards (December 2026)
+
+An audit traced "answers break after a few back-and-forth turns" and long-interview failures to these causes. Each fix was then re-reviewed by independent reviewers with adversarial verification, and the second round of findings is fixed too.
+
+| Cause | Fix |
+| --- | --- |
+| The microphone hears the candidate too; every spoken answer became a new "question", replaced the visible suggestion and polluted history. | The assist prompt answers the interviewer's most recent unanswered question, even when candidate filler follows it, and returns a hidden `[[LISTENING]]` marker only when no question is pending. `LiveTranscript` hides the marker (including split and spaced forms), keeps the last answer, and labels it with the question it answers. Typed questions carry a prefix so they are always answered. |
+| Retry counter never reset; three blips anywhere in a session ended it permanently. | `ReconnectPolicy` has no attempt cap: backoff 0.25 to 5 s, reset by a healthy connection or completed turn. Offline periods wait for the network (`NWPathMonitor`) without spending attempts. Only a continuous 10-minute outage stops. |
+| A 0.5 s audio queue; any overflow tore the connection down. | Three-second queue, oldest audio dropped with a rate-limited notice, batched sends. Only a send stuck for 3 s or a missing pong (5 s ping, 6 s timeout) reconnects. |
+| Audio sent into a connection that dropped was lost, so the next answer addressed a fragment or nothing. | Audio since the last confirmed user turn (up to 20 s) is replayed to the replacement connection if it is ready within 30 s, including speech a silently dead socket never reported. Network loss or a Wi-Fi/cellular handover triggers an immediate socket check. A question that lost its answer is retried once; an answer cut off mid-stream is rewritten. |
+| A 20 s view-model timeout paused the whole session, stopping the mic and the connection. | A soft 12 s timeout only clears the spinner. The connection watchdog reconnects after 30 s without an answer; repeated answer failures show an actionable notice but keep retrying. |
+| Audio delays, ring-buffer overflow, route changes and interruptions paused the whole session; engine configuration changes were not observed, so capture could go silent while showing Listening. | Capture restarts itself on route changes, engine reconfiguration, media-services reset, stalls and interruption end, with backoff when the hardware keeps failing, and on return to the foreground. Late buffers are dropped, not fatal. Ignored call alerts no longer interrupt capture. |
+| Backgrounding or locking the screen paused the session despite background audio mode. | With the microphone on, the session continues in the background. Text-only sessions pause and resume on return. |
+| Provider context grew every turn; the two-hour session limit forced a visible reconnect. | `RenewalPolicy` renews rarely (before 100 minutes or past 120k characters of context), only at a confirmed turn boundary with both the provider and the microphone quiet, with pre-roll audio and the full conversation re-seeded (same-role turns merged, older turns summarized into the prompt). |
+| Every checkpoint re-encoded and re-validated the whole store, including all past sessions; launch decoded everything on the main thread. | One file per session; a live checkpoint writes only its own file, coalesced to every 1.5 s. Loading happens off the main thread; failed writes are tracked and retried. Version 1 stores migrate safely. |
+
 ## Automated checks
 
-Run `swift test` and the unsigned simulator build documented in [README.md](../README.md). Tests should exercise protocol ordering, malformed or unknown messages, prompt/context bounds, cancellation and queue overflow with deterministic fixtures. Do not put provider keys in fixtures or make ordinary CI spend account credit.
+Run `swift test` and the unsigned simulator build documented in [README.md](../README.md). The connection service is tested through a scripted `AgentTransport`, so drops, stuck sends, missing answers, renewals and long runs of reconnects are exercised without a network or provider credit. Tests should exercise protocol ordering, malformed or unknown messages, prompt/context bounds, cancellation and queue overflow with deterministic fixtures. Do not put provider keys in fixtures or make ordinary CI spend account credit.
 
 CI is deliberately credential-free. A failed or unavailable live smoke test must be reported as unverified rather than treated as a pass.
 

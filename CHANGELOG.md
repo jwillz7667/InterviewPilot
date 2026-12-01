@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+### Fixed
+- Assist mode no longer treats the candidate's own spoken answer as a new question. The model answers the interviewer's most recent unanswered question (even when filler such as "great question" follows) and otherwise returns a hidden `[[LISTENING]]` marker; the last suggestion stays on screen.
+- Sessions no longer end after a few network blips. Retryable failures have no attempt cap (backoff up to 5 s), wait for the network while offline, and stop only after a continuous 10-minute outage.
+- Audio sent into a connection that dropped is replayed to the replacement (also when a silently dead socket never reported the speech), a question that lost its answer to a drop is retried once, and an answer cut off by a drop is rewritten for the same question.
+- A short network stall no longer tears the connection down; a dead link is detected within about 11 s, or 2 to 3 s after losing the network or a Wi-Fi to cellular handover.
+- A slow answer no longer pauses the whole session; repeated model failures show an actionable notice and keep retrying.
+- Audio capture restarts itself after route changes, engine reconfiguration, media-services resets, stalls and interruptions, with backoff, and on return to the foreground. Ignored call alerts no longer interrupt capture.
+- With the microphone on, locking the screen or switching apps no longer pauses the interview.
+- Muting while someone is speaking ends the turn instead of leaving input disabled.
+- Failed session saves are tracked and retried instead of being hidden by the next successful save.
+- Job import works on IPv6-only (NAT64) networks, checks the address actually connected to, upgrades http links to https, keeps visible text on Tailwind pages, and decodes escaped HTML in structured data. Windows-1252 text resumes import correctly.
+- Saving a different profile or importing a job no longer silently overwrites the current role and candidate facts.
+
+### Changed
+- Deepgram settings: Flux eager end-of-turn 0.4, `keyterms` from the company, role and job vocabulary, `gpt-4.1-nano` as the ordered fallback model (Gemini 2.5 Flash is being retired), a fallback voice, and 8 kHz mulaw output since speech is discarded. If Deepgram rejects these, the session retries once with a minimal known-good configuration.
+- Microphone audio is captured with a low-latency sink node and sent in 80 ms chunks as Flux recommends.
+- The connection renews rarely (before Deepgram's 2-hour limit or with very large context), only at a confirmed quiet turn boundary, with pre-roll audio, and re-seeds the full conversation with older turns summarized.
+- The built-in microphone is preferred; **Use external microphone** in Settings allows wired or USB inputs. Bluetooth headset microphones are not used.
+- Sessions are stored one file per interview and loaded off the main thread; live checkpoints write only that file. Version 1 stores migrate automatically.
+- Reference text in the prompt is sanitized so imported pages cannot close their section or inject the marker.
+
+### Added
+- "Answer for" label (showing the end of long questions) and the latest heard speech, shown separately.
+- **Shorter** and **Add example** refinements built from the answer on screen; **Answer now** (Deepgram `ForceEndTurn`) and **Answer last question**.
+- Haptic and a VoiceOver announcement with the start of each new suggestion; expiring status notices.
+- `LiveTranscript`, `ReconnectPolicy`, `RenewalPolicy`, `SentAudioHistory`, an `AgentTransport` seam and a network path monitor, with tests for long sessions, candidate speech, interruptions, typed questions, follow-ups, drops, offline periods, stuck sends, missing answers, renewals and storage.
+
+## Earlier unreleased backend work (removed by the Deepgram-only refactor)
+
 ### Added
 - `/health` now probes Redis with `PING` in addition to PostgreSQL, surfacing `redis: connected | unconfigured | disconnected` for readiness checks.
 - `PrivacyInfo.xcprivacy` declaring required-reason API use (`UserDefaults` CA92.1) and collected data types — required for App Store submission.

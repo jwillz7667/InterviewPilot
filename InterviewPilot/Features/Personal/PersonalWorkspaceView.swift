@@ -6,7 +6,12 @@ struct PersonalWorkspaceView: View {
     @Bindable var store: LocalInterviewStore
     let onStart: (InterviewConfiguration) -> Void
     @State private var configuration: InterviewConfiguration
+    /// False until `configuration` holds the loaded draft. Until then it is a
+    /// blank placeholder that must never be saved.
+    @State private var draftReady: Bool
     @State private var editingProfile: CandidateProfile?
+    @State private var profileEditorFromPrepare = false
+    @State private var importSummary: String?
     @State private var showingSettings = false
     @State private var showingResumeImporter = false
     @State private var importingResume = false
@@ -19,10 +24,54 @@ struct PersonalWorkspaceView: View {
     init(store: LocalInterviewStore, onStart: @escaping (InterviewConfiguration) -> Void) {
         self.store = store
         self.onStart = onStart
-        _configuration = State(initialValue: store.draft)
+        _configuration = State(initialValue: store.isLoaded ? store.draft : InterviewConfiguration())
+        _draftReady = State(initialValue: store.isLoaded)
     }
 
     var body: some View {
+        Group {
+            if draftReady {
+                tabs
+            } else {
+                ProgressView("Loading your workspace")
+            }
+        }
+        .onChange(of: store.isLoaded, initial: true) { _, loaded in
+            guard loaded, !draftReady else { return }
+            configuration = store.draft
+            draftReady = true
+        }
+        .task { await refreshKeyStatus() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .inactive, draftReady, !store.requiresRecovery {
+                perform { try await store.saveDraft(configuration) }
+            }
+        }
+        .sheet(item: $editingProfile) { profile in
+            CandidateEditor(profile: profile) { updated in
+                let isNew = !store.profiles.contains { $0.id == updated.id }
+                try await store.saveProfile(updated)
+                // Editing another profile must not replace the setup. A profile
+                // created from Prepare fills the setup only when it has no resume yet.
+                let fillsEmptySetup = profileEditorFromPrepare && isNew
+                    && configuration.resume.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                guard updated.id == configuration.profileID || fillsEmptySetup else { return }
+                applyProfile(updated)
+                try await store.saveDraft(configuration)
+            }
+        }
+        .sheet(isPresented: $showingSettings, onDismiss: { Task { await refreshKeyStatus() } }) {
+            PersonalSettingsView()
+        }
+        .alert("Unable to complete that action", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK") { error = nil }
+        } message: { Text(error ?? "") }
+        .fileImporter(isPresented: $showingResumeImporter, allowedContentTypes: [.pdf, .plainText], allowsMultipleSelection: false) { result in
+            importResume(result)
+        }
+    }
+
+    private var tabs: some View {
         TabView {
             Tab("Prepare", systemImage: "waveform.badge.mic") {
                 NavigationStack { preparation }
@@ -35,26 +84,6 @@ struct PersonalWorkspaceView: View {
             }
         }
         .tint(.indigo)
-        .onAppear { refreshKeyStatus() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .inactive { perform { try await store.saveDraft(configuration) } }
-        }
-        .sheet(item: $editingProfile) { profile in
-            CandidateEditor(profile: profile) { updated in
-                try await store.saveProfile(updated)
-                configuration.useProfile(updated)
-                try await store.saveDraft(configuration)
-            }
-        }
-        .sheet(isPresented: $showingSettings, onDismiss: refreshKeyStatus) {
-            PersonalSettingsView()
-        }
-        .alert("Unable to complete that action", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("OK") { error = nil }
-        } message: { Text(error ?? "") }
-        .fileImporter(isPresented: $showingResumeImporter, allowedContentTypes: [.pdf, .plainText], allowsMultipleSelection: false) { result in
-            importResume(result)
-        }
     }
 
     private var preparation: some View {
@@ -75,16 +104,16 @@ struct PersonalWorkspaceView: View {
                 Picker("Mode", selection: $configuration.mode) {
                     ForEach(InterviewRunMode.allCases) { Text($0.title).tag($0) }
                 }
-                if !store.profiles.isEmpty {
-                    Menu {
-                        ForEach(store.profiles) { profile in
-                            Button(profile.name.isEmpty ? "Unnamed profile" : profile.name) {
-                                configuration.useProfile(profile)
-                            }
+                Menu {
+                    ForEach(store.profiles) { profile in
+                        Button(profile.name.isEmpty ? "Unnamed profile" : profile.name) {
+                            applyProfile(profile)
                         }
-                    } label: {
-                        Label(configuration.candidateName.isEmpty ? "Choose saved profile" : configuration.candidateName, systemImage: "person.crop.circle")
                     }
+                    if !store.profiles.isEmpty { Divider() }
+                    Button("New profile", systemImage: "plus") { editProfile(CandidateProfile(), fromPrepare: true) }
+                } label: {
+                    Label(profileMenuTitle, systemImage: "person.crop.circle")
                 }
                 TextField("Candidate name", text: $configuration.candidateName)
                     .textContentType(.name)
@@ -114,6 +143,8 @@ struct PersonalWorkspaceView: View {
                 if !configuration.jobURL.isEmpty && configuration.jobURL != configuration.importedJobURL {
                     Text("Import this URL to update the context, or clear it and paste the job description below.")
                         .font(.caption).foregroundStyle(.orange)
+                } else if let importSummary, !configuration.jobURL.isEmpty {
+                    Text(importSummary).font(.caption).foregroundStyle(.secondary)
                 }
                 labeledEditor("Job description", text: $configuration.jobDescription, height: 130)
                 labeledEditor("Notes, interview stage, and priorities", text: $configuration.notes, height: 90)
@@ -191,7 +222,7 @@ struct PersonalWorkspaceView: View {
                 ContentUnavailableView("Your candidate profiles", systemImage: "person.text.rectangle", description: Text("Save your resume and verified project details for future interviews."))
             }
             ForEach(store.profiles) { profile in
-                Button { editingProfile = profile } label: {
+                Button { editProfile(profile, fromPrepare: false) } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(profile.name.isEmpty ? "Unnamed profile" : profile.name).font(.headline).foregroundStyle(.primary)
                         Text(profile.role.isEmpty ? "Tap to edit" : profile.role).font(.subheadline).foregroundStyle(.secondary)
@@ -206,7 +237,7 @@ struct PersonalWorkspaceView: View {
         .navigationTitle("Profiles")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button { editingProfile = CandidateProfile() } label: { Image(systemName: "plus") }
+                Button { editProfile(CandidateProfile(), fromPrepare: false) } label: { Image(systemName: "plus") }
                     .accessibilityLabel("Add candidate profile")
             }
         }
@@ -214,6 +245,10 @@ struct PersonalWorkspaceView: View {
 
     private var history: some View {
         List {
+            if let notice = store.storageNotice {
+                Label(notice, systemImage: "externaldrive.badge.exclamationmark")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             if store.sessions.isEmpty {
                 ContentUnavailableView("Your sessions stay here", systemImage: "clock", description: Text("Saved questions and answers are available offline on this device."))
             }
@@ -245,27 +280,62 @@ struct PersonalWorkspaceView: View {
         }
     }
 
-    private func refreshKeyStatus() {
-        do { hasKey = try DeepgramKeyStore.load() != nil }
-        catch { self.error = error.localizedDescription }
+    private var profileMenuTitle: String {
+        if !configuration.candidateName.isEmpty { return configuration.candidateName }
+        return store.profiles.isEmpty ? "Create a profile" : "Choose saved profile"
+    }
+
+    private func editProfile(_ profile: CandidateProfile, fromPrepare: Bool) {
+        profileEditorFromPrepare = fromPrepare
+        editingProfile = profile
+    }
+
+    /// A profile without a role keeps the role already chosen for this interview.
+    private func applyProfile(_ profile: CandidateProfile) {
+        let role = configuration.role
+        configuration.useProfile(profile)
+        if profile.role.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { configuration.role = role }
+    }
+
+    /// Reads the Keychain off the main thread. Returns nil when the Keychain
+    /// could not be read; the error is shown.
+    @discardableResult
+    private func refreshKeyStatus() async -> Bool? {
+        do {
+            hasKey = try await DeepgramKeyStore.loadAsync() != nil
+            return hasKey
+        } catch {
+            self.error = error.localizedDescription
+            return nil
+        }
     }
 
     private func launch() {
-        guard !importingJob && !importingResume else { return }
+        guard !launching, !importingJob, !importingResume else { return }
         let jobURL = configuration.jobURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard jobURL.isEmpty || (jobURL == configuration.importedJobURL && !configuration.jobDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) else {
             error = "Import the job listing first. If it cannot be opened, clear the URL and paste the job description before starting."
             return
         }
-        refreshKeyStatus()
-        guard hasKey else { showingSettings = true; return }
         launching = true
         Task {
-            defer { launching = false }
-            do {
-                try await store.saveDraft(configuration)
-                onStart(configuration)
-            } catch { self.error = error.localizedDescription }
+            switch await refreshKeyStatus() {
+            case true?:
+                break
+            case false?:
+                launching = false
+                showingSettings = true
+                return
+            case nil:
+                launching = false
+                return
+            }
+            let started = configuration
+            onStart(started)
+            launching = false
+            // Saved separately so a storage problem never stops the session.
+            // A failure shows in the Local storage section.
+            Task { try? await store.saveDraft(started) }
         }
     }
 
@@ -280,6 +350,7 @@ struct PersonalWorkspaceView: View {
         let requestedURL = configuration.jobURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !requestedURL.isEmpty, !importingJob else { return }
         importingJob = true
+        importSummary = nil
         Task {
             defer { importingJob = false }
             do {
@@ -289,10 +360,35 @@ struct PersonalWorkspaceView: View {
                 configuration.jobDescription = imported.text
                 configuration.jobURL = imported.url.absoluteString
                 configuration.importedJobURL = imported.url.absoluteString
-                if !imported.title.isEmpty { configuration.role = imported.title }
-                if !imported.company.isEmpty { configuration.company = imported.company }
+                importSummary = applyImportedDetails(imported)
             } catch { self.error = error.localizedDescription }
         }
+    }
+
+    /// Role and company change only when empty or when the posting's
+    /// structured data names them; a page heading is often a site banner.
+    /// Returns a short note on what changed.
+    private func applyImportedDetails(_ imported: ImportedJobDescription) -> String {
+        var updated = ["job description"]
+        var kept: [String] = []
+        let title = imported.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let role = configuration.role.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty, title != role {
+            if role.isEmpty || imported.titleIsStructured {
+                configuration.role = title
+                updated.append("target role")
+            } else {
+                kept.append("Kept your target role. The page heading was \u{201C}\(title)\u{201D}.")
+            }
+        }
+        let company = imported.company.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentCompany = configuration.company.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !company.isEmpty, company != currentCompany, currentCompany.isEmpty || imported.titleIsStructured {
+            configuration.company = company
+            updated.append("company")
+        }
+        let list = ListFormatter.localizedString(byJoining: updated)
+        return (["Updated the \(list)."] + kept).joined(separator: " ")
     }
 
     private func importResume(_ result: Result<[URL], Error>) {
@@ -317,7 +413,8 @@ struct PersonalWorkspaceView: View {
                         extracted = content
                     } else {
                         let data = try Data(contentsOf: url)
-                        guard let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else {
+                        guard let content = ResumeTextDecoder.decode(data),
+                              !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                             throw ResumeImportError.noText
                         }
                         extracted = content
@@ -328,6 +425,36 @@ struct PersonalWorkspaceView: View {
                 configuration.resume = text
             } catch { self.error = error.localizedDescription }
         }
+    }
+}
+
+/// Plain-text decoding. UTF-16 and UTF-32 are used only with a byte order
+/// mark: Windows-1252 bytes also decode as BOM-less UTF-16 and turn into
+/// CJK-looking text. Anything lossy is refused.
+nonisolated private enum ResumeTextDecoder {
+    static func decode(_ data: Data) -> String? {
+        let marks: [(bom: [UInt8], encoding: String.Encoding)] = [
+            ([0xFF, 0xFE, 0x00, 0x00], .utf32LittleEndian),
+            ([0x00, 0x00, 0xFE, 0xFF], .utf32BigEndian),
+            ([0xEF, 0xBB, 0xBF], .utf8),
+            ([0xFF, 0xFE], .utf16LittleEndian),
+            ([0xFE, 0xFF], .utf16BigEndian)
+        ]
+        let head = [UInt8](data.prefix(4))
+        if let mark = marks.first(where: { head.starts(with: $0.bom) }) {
+            return String(data: data.dropFirst(mark.bom.count), encoding: mark.encoding)
+        }
+        if let text = String(data: data, encoding: .utf8) { return text }
+        var converted: NSString?
+        var lossy: ObjCBool = false
+        let unmarked: [String.Encoding] = [.utf16, .utf16LittleEndian, .utf16BigEndian, .utf32, .utf32LittleEndian, .utf32BigEndian]
+        let detected = NSString.stringEncoding(for: data, encodingOptions: [
+            .suggestedEncodingsKey: [String.Encoding.utf8, .windowsCP1252, .macOSRoman].map(\.rawValue),
+            .disallowedEncodingsKey: unmarked.map(\.rawValue),
+            .allowLossyKey: false
+        ], convertedString: &converted, usedLossyConversion: &lossy)
+        guard detected != 0, !lossy.boolValue, let converted else { return nil }
+        return converted as String
     }
 }
 
@@ -383,7 +510,9 @@ private struct CandidateEditor: View {
 
 private struct PersonalSettingsView: View {
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("useExternalMicrophone") private var useExternalMicrophone = false
     @State private var key = ""
+    @State private var working = false
     @State private var saved = false
     @State private var message: String?
     @State private var isError = false
@@ -398,17 +527,11 @@ private struct PersonalSettingsView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.asciiCapable)
-                    Button(saved ? "Replace key" : "Save key") {
-                        do {
-                            try DeepgramKeyStore.save(key)
-                            key = ""
-                            saved = true
-                            isError = false
-                            message = "Saved securely in this device’s Keychain. The connection is checked when a session starts."
-                        } catch { isError = true; message = error.localizedDescription }
-                    }.disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(saved ? "Replace key" : "Save key", action: saveKey)
+                        .disabled(working || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     if saved {
                         Button("Remove saved key", role: .destructive) { confirmRemove = true }
+                            .disabled(working)
                     }
                 } header: {
                     Text("Deepgram")
@@ -416,6 +539,13 @@ private struct PersonalSettingsView: View {
                     Text("Your Deepgram account covers transcription and managed response generation. No separate OpenAI key is needed.")
                 }
                 if let message { Text(message).foregroundStyle(isError ? Color.red : Color.secondary) }
+                Section {
+                    Toggle("Use external microphone", isOn: $useExternalMicrophone)
+                } header: {
+                    Text("Microphone")
+                } footer: {
+                    Text("Off: the built-in microphone is always used, so a plugged-in headset cannot replace the mic that hears the interviewer. On: a wired or USB microphone is used when connected.")
+                }
                 Section("Your data") {
                     Text("Profiles and session history stay on this device. Export important sessions before deleting the app.")
                     Text("During a session, microphone audio and the context you provide are sent to Deepgram. Suggested answers are shown silently on screen.")
@@ -424,21 +554,44 @@ private struct PersonalSettingsView: View {
             }
             .navigationTitle("Settings")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .onAppear {
-                do { saved = try DeepgramKeyStore.load() != nil }
+            .task {
+                do { saved = try await DeepgramKeyStore.loadAsync() != nil }
                 catch { isError = true; message = error.localizedDescription }
             }
             .confirmationDialog("Remove the key from this device?", isPresented: $confirmRemove, titleVisibility: .visible) {
-                Button("Remove key", role: .destructive) {
-                    do {
-                        try DeepgramKeyStore.remove()
-                        saved = false
-                        key = ""
-                        isError = false
-                        message = "Key removed."
-                    } catch { isError = true; message = error.localizedDescription }
-                }
+                Button("Remove key", role: .destructive, action: removeKey)
             }
+        }
+    }
+
+    // Keychain work runs off the main thread.
+
+    private func saveKey() {
+        let candidate = key
+        working = true
+        Task {
+            defer { working = false }
+            do {
+                try await DeepgramKeyStore.saveAsync(candidate)
+                key = ""
+                saved = true
+                isError = false
+                message = "Saved securely in this device’s Keychain. The connection is checked when a session starts."
+            } catch { isError = true; message = error.localizedDescription }
+        }
+    }
+
+    private func removeKey() {
+        working = true
+        Task {
+            defer { working = false }
+            do {
+                try await DeepgramKeyStore.removeAsync()
+                saved = false
+                key = ""
+                isError = false
+                message = "Key removed."
+            } catch { isError = true; message = error.localizedDescription }
         }
     }
 }

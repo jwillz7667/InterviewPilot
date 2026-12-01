@@ -4,7 +4,7 @@ import XCTest
 
 final class DeepgramProtocolTests: XCTestCase, @unchecked Sendable {
     func testSettingsUseOnlyDeepgramManagedModelsAndPCM() throws {
-        let text = try DeepgramProtocol.settings(prompt: "Candidate facts", history: [
+        let text = try DeepgramProtocol.settings(.init(prompt: "Candidate facts"), history: [
             .init(role: .user, content: "Tell me about a project."),
             .init(role: .assistant, content: "I built a delivery application.")
         ])
@@ -31,10 +31,10 @@ final class DeepgramProtocolTests: XCTestCase, @unchecked Sendable {
     }
 
     func testPromptLimitRejectsRatherThanSilentlyRemovingCandidateFacts() {
-        XCTAssertThrowsError(try DeepgramProtocol.settings(prompt: String(repeating: "a", count: 25_001), history: [])) {
+        XCTAssertThrowsError(try DeepgramProtocol.settings(.init(prompt: String(repeating: "a", count: 25_001)), history: [])) {
             XCTAssertEqual($0 as? AgentClientError, .promptTooLong)
         }
-        XCTAssertThrowsError(try DeepgramProtocol.settings(prompt: " \n ", history: [])) {
+        XCTAssertThrowsError(try DeepgramProtocol.settings(.init(prompt: " \n "), history: [])) {
             XCTAssertEqual($0 as? AgentClientError, .emptyPrompt)
         }
     }
@@ -101,7 +101,9 @@ final class DeepgramProtocolTests: XCTestCase, @unchecked Sendable {
     func testDocumentedSessionLimitWarningSchedulesRenewal() throws {
         let decoded = try DeepgramProtocol.decode(#"{"type":"Warning","code":"MAXIMUM_SESSION_LENGTH_APPROACHING"}"#)
         XCTAssertEqual(decoded, .warning(code: "MAXIMUM_SESSION_LENGTH_APPROACHING"))
-        XCTAssertTrue(DeepgramProtocol.warning(code: "MAXIMUM_SESSION_LENGTH_APPROACHING").contains("reconnect between turns"))
+        XCTAssertTrue(DeepgramProtocol.warning(code: "MAXIMUM_SESSION_LENGTH_APPROACHING")?.contains("reconnect between turns") == true)
+        XCTAssertNil(DeepgramProtocol.warning(code: "SPEAK_REQUEST_FAILED"), "voice details are irrelevant to a text-only app")
+        XCTAssertNil(DeepgramProtocol.warning(code: "SOME_FUTURE_WARNING"))
     }
 
     func testProviderSecretsAreNeverCopiedIntoUserFacingFailures() throws {
@@ -167,5 +169,143 @@ final class DeepgramProtocolTests: XCTestCase, @unchecked Sendable {
         // Keep the original stream alive through reconnect, as a retiring
         // sender task can be. It must not consume the new connection's signal.
         _ = first
+    }
+
+    func testKeytermsAreSentOnlyWhenPresentAndAreBounded() throws {
+        let without = try DeepgramProtocol.settings(.init(prompt: "Facts"), history: [])
+        XCTAssertFalse(without.contains("keyterms"))
+        let terms = ["Acme", "acme", " SwiftUI ", ""] + (0..<100).map { "Term\($0)" } + [String(repeating: "x", count: 80)]
+        let bounded = DeepgramProtocol.boundedKeyterms(terms)
+        XCTAssertEqual(bounded.first, "Acme")
+        XCTAssertEqual(bounded[1], "SwiftUI")
+        XCTAssertEqual(bounded.count, DeepgramProtocol.maximumKeyterms)
+        XCTAssertFalse(bounded.contains { $0.count > DeepgramProtocol.maximumKeytermCharacters })
+        let with = try DeepgramProtocol.settings(.init(prompt: "Facts", keyterms: ["Acme"]), history: [])
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(with.utf8)) as? [String: Any])
+        let agent = try XCTUnwrap(root["agent"] as? [String: Any])
+        let listen = try XCTUnwrap((agent["listen"] as? [String: Any])?["provider"] as? [String: Any])
+        XCTAssertEqual(listen["keyterms"] as? [String], ["Acme"])
+    }
+
+    func testTransientModelAndAnswerFailuresReconnectInsteadOfEndingTheInterview() {
+        XCTAssertTrue(DeepgramProtocol.failure(code: "FAILED_TO_THINK").canRetry)
+        XCTAssertTrue(DeepgramProtocol.failure(code: "NO_ANSWER").canRetry)
+        XCTAssertTrue(DeepgramProtocol.failure(code: "AUDIO_SEND_TIMEOUT").canRetry)
+        XCTAssertFalse(DeepgramProtocol.failure(code: "INVALID_SETTINGS").canRetry)
+    }
+
+    func testDefaultQueueHoldsThreeSecondsAndOverflowIsNotFatal() {
+        let queue = AgentAudioQueue()
+        XCTAssertEqual(queue.maximumBytes, 96_000)
+        _ = queue.start()
+        let frame = Data(count: 640)
+        for _ in 0..<200 { queue.push(frame) } // four seconds without a consumer
+        XCTAssertEqual(queue.bufferedBytes, 96_000)
+        XCTAssertTrue(queue.takeDroppedFlag())
+        // Newest audio is kept, and the queue keeps working.
+        queue.push(Data(repeating: 7, count: 640))
+        var last: Data?
+        while let next = queue.pop() { last = next }
+        XCTAssertEqual(last, Data(repeating: 7, count: 640))
+    }
+
+    func testBatchPopJoinsBacklogWithinLimit() {
+        let queue = AgentAudioQueue(maximumBytes: 10_000)
+        _ = queue.start()
+        for index in 0..<10 { queue.push(Data(repeating: UInt8(index), count: 640)) }
+        let first = queue.popBatch(maximumBytes: 2_000)
+        XCTAssertEqual(first?.count, 1_920)
+        XCTAssertEqual(first?.first, 0)
+        XCTAssertEqual(first?.last, 2)
+        XCTAssertEqual(queue.bufferedBytes, 7 * 640)
+        var total = 0
+        while let batch = queue.popBatch(maximumBytes: 2_000) { total += batch.count }
+        XCTAssertEqual(total, 7 * 640)
+        XCTAssertNil(queue.popBatch(maximumBytes: 2_000))
+    }
+
+    func testPlannedRenewalKeepsAudioCapturedBetweenConnections() async {
+        let queue = AgentAudioQueue(maximumBytes: 8)
+        _ = queue.start()
+        queue.push(Data([1, 1]))
+        queue.detachConsumer()
+        queue.push(Data([2, 2])) // spoken while the next connection opens
+        let next = queue.start(retainingBufferedAudio: true)
+        var iterator = next.makeAsyncIterator()
+        _ = await iterator.next()
+        XCTAssertEqual(queue.pop(), Data([1, 1]))
+        XCTAssertEqual(queue.pop(), Data([2, 2]))
+        // A normal start never replays earlier audio.
+        queue.push(Data([3, 3]))
+        _ = queue.start()
+        XCTAssertNil(queue.pop())
+    }
+
+    private func settingsObject(_ profile: AgentSettingsProfile) throws -> [String: Any] {
+        let text = try DeepgramProtocol.settings(.init(prompt: "Facts", keyterms: ["Acme"], profile: profile), history: [])
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+    }
+
+    func testStandardSettingsUseVerifiedLowLatencyOptions() throws {
+        let root = try settingsObject(.standard)
+        let output = try XCTUnwrap((root["audio"] as? [String: Any])?["output"] as? [String: Any])
+        XCTAssertEqual(output["encoding"] as? String, "mulaw")
+        XCTAssertEqual(output["sample_rate"] as? Int, 8_000)
+        let agent = try XCTUnwrap(root["agent"] as? [String: Any])
+        let listen = try XCTUnwrap((agent["listen"] as? [String: Any])?["provider"] as? [String: Any])
+        XCTAssertEqual(listen["model"] as? String, "flux-general-en")
+        XCTAssertEqual(listen["version"] as? String, "v2")
+        let eager = try XCTUnwrap(listen["eager_eot_threshold"] as? Double)
+        let confirm = try XCTUnwrap(listen["eot_threshold"] as? Double)
+        XCTAssertTrue((0.3...0.9).contains(eager) && eager <= confirm, "Flux requires 0.3-0.9 and eager <= eot")
+        XCTAssertTrue((0.5...1.0).contains(confirm))
+        let think = try XCTUnwrap(agent["think"] as? [[String: Any]])
+        let models = think.compactMap { ($0["provider"] as? [String: Any])?["model"] as? String }
+        XCTAssertEqual(models, ["gpt-4.1-mini", "gpt-4.1-nano"])
+        let speak = try XCTUnwrap(agent["speak"] as? [[String: Any]])
+        XCTAssertEqual(speak.count, 2)
+        XCTAssertEqual((speak[0]["provider"] as? [String: Any])?["model"] as? String, "flux-kit-en")
+    }
+
+    func testCompatibilitySettingsAreMinimal() throws {
+        let root = try settingsObject(.compatibility)
+        let agent = try XCTUnwrap(root["agent"] as? [String: Any])
+        XCTAssertNotNil(agent["think"] as? [String: Any], "single think object")
+        XCTAssertNotNil(agent["speak"] as? [String: Any], "single speak object")
+        let listen = try XCTUnwrap((agent["listen"] as? [String: Any])?["provider"] as? [String: Any])
+        XCTAssertNil(listen["keyterms"])
+        XCTAssertNil(listen["eager_eot_threshold"])
+    }
+
+    func testHistoryMergesSameRoleAndSummarizesOlderTurns() {
+        var history: [AgentHistoryMessage] = []
+        for turn in 0..<60 {
+            history.append(.init(role: .user, content: "Question \(turn) part one"))
+            history.append(.init(role: .user, content: "and part two?"))
+            history.append(.init(role: .assistant, content: "Answer \(turn). " + String(repeating: "Detail. ", count: 60)))
+        }
+        let plan = DeepgramProtocol.contextPlan(history)
+        XCTAssertFalse(zip(plan.messages, plan.messages.dropFirst()).contains { $0.role == $1.role }, "same-role runs are merged")
+        XCTAssertLessThanOrEqual(plan.messages.reduce(0) { $0 + $1.content.count }, DeepgramProtocol.maximumHistoryCharacters)
+        XCTAssertTrue(plan.messages.last?.content.hasPrefix("Answer 59.") == true)
+        let digest = try? XCTUnwrap(plan.digest)
+        XCTAssertTrue(digest?.contains("Question 0 part one") == true || digest?.contains("Answer 0.") == true || (digest?.count ?? 0) > 0)
+        XCTAssertLessThanOrEqual(digest?.count ?? 0, DeepgramProtocol.maximumDigestCharacters)
+        let settings = (try? DeepgramProtocol.settings(.init(prompt: "Facts"), history: history)) ?? ""
+        XCTAssertTrue(settings.contains("earlier_interview_summary"))
+    }
+
+    func testDigestNeverPushesThePromptOverTheLimit() {
+        let prompt = String(repeating: "p", count: DeepgramProtocol.maximumPromptCharacters - 100)
+        XCTAssertEqual(DeepgramProtocol.promptWithDigest(prompt, digest: String(repeating: "d", count: 5_000)), prompt)
+        let roomy = DeepgramProtocol.promptWithDigest("Facts", digest: "Heard: Q")
+        XCTAssertTrue(roomy.contains("Heard: Q"))
+    }
+
+    func testRMSDetectsSpeechLevel() {
+        XCTAssertEqual(DeepgramProtocol.rms(ofPCM16: Data(count: 640)), 0)
+        var loud = Data()
+        for _ in 0..<320 { withUnsafeBytes(of: Int16(16_384).littleEndian) { loud.append(contentsOf: $0) } }
+        XCTAssertEqual(DeepgramProtocol.rms(ofPCM16: loud), 0.5, accuracy: 0.001)
     }
 }
