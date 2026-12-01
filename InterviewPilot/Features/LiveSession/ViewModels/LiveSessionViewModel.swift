@@ -63,6 +63,8 @@ final class LiveSessionViewModel {
     @ObservationIgnored private var activeSince: Date?
     @ObservationIgnored private var accumulatedActiveSeconds: TimeInterval = 0
     @ObservationIgnored private var resentTypedQuestions: Set<String> = []
+    /// Only the latest microphone toggle may take effect after an await.
+    @ObservationIgnored private var microphoneToggle = 0
 
     /// A response with no new provider events for this long stops showing a
     /// spinner. Recovery of a dead connection is the agent watchdog's job.
@@ -76,6 +78,7 @@ final class LiveSessionViewModel {
     static let practiceStartInstruction = "Start the practice interview with one role-specific question."
     static let retryInstruction = "The connection dropped before you replied to the last transcript message. Reply to it now, following your instructions."
     static let answerNowInstruction = "Write the suggested answer to the interviewer's most recent question now."
+    static let cutOffInstruction = "Your previous reply was cut off by a dropped connection. Write the complete suggested answer to the same question again."
 
     init(configuration: InterviewConfiguration, store: LocalInterviewStore) {
         self.configuration = configuration
@@ -127,8 +130,12 @@ final class LiveSessionViewModel {
     /// model judged was not a question.
     var canAnswerNow: Bool {
         guard isReady, isRunning, !transcript.isThinking else { return false }
-        return (transcript.userIsSpeaking && audio.isCapturing) || lastTurnUnanswered
+        return (speechInProgress && audio.isCapturing) || lastTurnUnanswered
     }
+
+    /// Speech is in progress by the transcript or by the provider's own state,
+    /// which stays true through a long question.
+    private var speechInProgress: Bool { transcript.userIsSpeaking || agent.isUserSpeaking }
 
     var isReady: Bool { connectionState == .ready }
 
@@ -198,7 +205,10 @@ final class LiveSessionViewModel {
         startClock()
     }
 
-    func pause(reason: String? = nil) {
+    /// - Parameter autoResume: true when the app pauses itself and will resume
+    ///   on its own (backgrounding a text-only session); an unanswered question
+    ///   is then retried after resuming.
+    func pause(reason: String? = nil, autoResume: Bool = false) {
         lifetime = UUID()
         isStarting = false
         let wasRunning = isRunning
@@ -209,7 +219,7 @@ final class LiveSessionViewModel {
         speechTimeoutTask?.cancel()
         clockTask?.cancel()
         transcript.connectionInterrupted()
-        _ = transcript.takeInterruptedTurn() // a deliberate pause never auto-retries
+        if !autoResume { transcript.discardInterruptedTurn() } // a deliberate pause never auto-retries
         UIApplication.shared.isIdleTimerDisabled = false
         if wasRunning, let since = activeSince { accumulatedActiveSeconds += Date().timeIntervalSince(since) }
         activeSince = nil
@@ -234,7 +244,7 @@ final class LiveSessionViewModel {
             return
         }
         pausedForBackground = true
-        pause(reason: "Paused while the app was in the background. It resumes when you return.")
+        pause(reason: "Paused while the app was in the background. It resumes when you return.", autoResume: true)
     }
 
     func becameActive() async {
@@ -246,17 +256,21 @@ final class LiveSessionViewModel {
 
     func setMicrophoneEnabled(_ enabled: Bool) async {
         microphoneEnabled = enabled
+        microphoneToggle &+= 1
+        let toggle = microphoneToggle
         guard enabled else {
             // End the open turn first so the provider transcribes what was said
             // and the speaking state clears instead of hanging until unmute.
-            if isReady, transcript.userIsSpeaking { try? await agent.forceEndTurn() }
+            if isReady, speechInProgress { try? await agent.forceEndTurn() }
+            // A newer toggle (for example a quick undo) wins.
+            guard toggle == microphoneToggle, !microphoneEnabled else { return }
             audio.stopCapture()
             return
         }
         guard isRunning else { return }
         do {
             try await audio.ensureMicrophonePermission()
-            guard isRunning, microphoneEnabled else { return }
+            guard toggle == microphoneToggle, isRunning, microphoneEnabled else { return }
             startMicrophone()
         } catch {
             microphoneEnabled = false
@@ -269,7 +283,10 @@ final class LiveSessionViewModel {
     @discardableResult
     func sendQuestion(_ raw: String) async -> Bool {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return await send(text, sent: InterviewConfiguration.typedQuestionPayload(text), kind: .question)
+        // The prefix only means something to the assist prompt; in practice the
+        // typed text is the candidate's answer and is sent as is.
+        let payload = configuration.mode == .assist ? InterviewConfiguration.typedQuestionPayload(text) : text
+        return await send(text, sent: payload, kind: .question)
     }
 
     /// Ask for a refined version of the answer on screen.
@@ -283,7 +300,7 @@ final class LiveSessionViewModel {
     /// detection, or asks for an answer the model withheld.
     func answerNow() async {
         guard canAnswerNow else { return }
-        if transcript.userIsSpeaking {
+        if speechInProgress, audio.isCapturing {
             do { try await agent.forceEndTurn() }
             catch { show("Could not end the turn right now. Wait a moment or type the question.", .input) }
         } else {
@@ -333,9 +350,15 @@ final class LiveSessionViewModel {
                 }
             }
             if notice?.kind == .connection, previous != .renewing { show("Reconnected.", .info) }
-            if let question = transcript.takeInterruptedTurn() {
-                show("Reconnected. Retrying the last question: \(question.suffix(80))", .info)
-                Task { [weak self] in _ = await self?.send(Self.retryInstruction, kind: .control) }
+            if let turn = transcript.takeInterruptedTurn() {
+                switch turn {
+                case .unanswered(let question):
+                    show("Reconnected. Retrying the last question: \(question.suffix(80))", .info)
+                    Task { [weak self] in _ = await self?.send(Self.retryInstruction, kind: .control) }
+                case .cutOff:
+                    show("Reconnected. The answer was cut off, so it is being written again.", .info)
+                    Task { [weak self] in _ = await self?.send(Self.cutOffInstruction, kind: .followUp) }
+                }
             } else {
                 startPracticeIfNeeded()
             }
@@ -355,7 +378,7 @@ final class LiveSessionViewModel {
             speechTimeoutTask?.cancel()
             clockTask?.cancel()
             transcript.connectionInterrupted()
-            _ = transcript.takeInterruptedTurn()
+            transcript.discardInterruptedTurn()
             if let since = activeSince { accumulatedActiveSeconds += Date().timeIntervalSince(since) }
             activeSince = nil
             show(message, .error)
@@ -368,12 +391,20 @@ final class LiveSessionViewModel {
 
     private func receive(_ event: AgentEvent) {
         guard isRunning else { return }
-        switch event {
-        case .warning(let message): show(message, .connection)
-        case .inputRejected(let message): show(message, .input)
-        default: break
+        if case .warning(let message) = event { show(message, .connection) }
+        let update = transcript.apply(event, at: Date())
+        if case .inputRejected(let message) = event {
+            switch update.rejectedKind {
+            case .question?, nil: show(message, .input)
+            case .followUp?: show("Deepgram was busy and did not rewrite the answer. Try again in a moment.", .input)
+            case .control?:
+                if configuration.mode == .assist {
+                    lastTurnUnanswered = true
+                    show("Deepgram was busy and did not answer. Tap Answer last question.", .input)
+                }
+            }
         }
-        apply(transcript.apply(event, at: Date()))
+        apply(update)
         if transcript.isThinking { armResponseTimeout() } else { responseTimeoutTask?.cancel() }
         if transcript.userIsSpeaking { armSpeechTimeout() } else { speechTimeoutTask?.cancel() }
     }
@@ -388,13 +419,19 @@ final class LiveSessionViewModel {
         }
         if update.heardWithoutAnswer { lastTurnUnanswered = true }
         if let rejected = update.rejectedInput { rejectedQuestion = rejected }
-        switch update.rejectedKind {
-        case .followUp?:
-            show("Deepgram did not rewrite the answer. Try again once the current turn finishes.", .input)
-        case .control?:
-            if configuration.mode == .practice, !transcript.hasAssistantMessage { startPracticeIfNeeded() }
-        case .question?, nil:
-            break
+        if update.heardWithoutAnswer {
+            // The marker answered a hidden request: say so instead of staying silent.
+            switch update.rejectedKind {
+            case .followUp?:
+                show("Deepgram did not rewrite the answer. Try again once the current turn finishes.", .input)
+            case .control? where configuration.mode == .assist:
+                show("The model did not treat the last turn as a question. Type the question to get an answer.", .input)
+            default:
+                break
+            }
+        }
+        if update.rejectedKind == .control, configuration.mode == .practice, !transcript.hasAssistantMessage {
+            startPracticeIfNeeded()
         }
         if let typed = update.unansweredTypedQuestion, !resentTypedQuestions.contains(typed) {
             // The model took a typed question for chatter. Ask for it explicitly, once.
@@ -446,7 +483,9 @@ final class LiveSessionViewModel {
         responseTimeoutTask = Task { [weak self] in
             do { try await Task.sleep(for: Self.responseQuietTimeout) } catch { return }
             guard let self, self.lifetime == ticket, self.isRunning, self.transcript.isThinking else { return }
-            self.transcript.responseTimedOut()
+            // No text at all: offer the one-tap retry while the watchdog decides
+            // whether the connection is dead.
+            if self.transcript.responseTimedOut(), self.configuration.mode == .assist { self.lastTurnUnanswered = true }
         }
     }
 
@@ -456,6 +495,12 @@ final class LiveSessionViewModel {
         speechTimeoutTask = Task { [weak self] in
             do { try await Task.sleep(for: Self.speechQuietTimeout) } catch { return }
             guard let self, self.lifetime == ticket, self.isRunning, self.transcript.userIsSpeaking else { return }
+            // A long question keeps the microphone loud; only silence ends it.
+            if self.audio.isCapturing, let loud = self.agent.lastLoudAudioAt,
+               loud.duration(to: .now) < .seconds(2) {
+                self.armSpeechTimeout()
+                return
+            }
             self.transcript.speechEnded()
         }
     }

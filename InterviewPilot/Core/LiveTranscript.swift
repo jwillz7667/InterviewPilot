@@ -41,6 +41,20 @@ nonisolated enum ManualInputKind: Equatable, Sendable {
     var isVisible: Bool { self == .question }
 }
 
+/// A turn the connection lost before it was fully answered.
+nonisolated enum InterruptedTurn: Equatable, Sendable {
+    /// No answer text arrived; ask for the answer.
+    case unanswered(String)
+    /// The answer stopped partway; ask for the complete answer again.
+    case cutOff(String)
+
+    var question: String {
+        switch self {
+        case .unanswered(let question), .cutOff(let question): question
+        }
+    }
+}
+
 /// Changes the owner must act on after an event.
 nonisolated struct TranscriptUpdate: Equatable, Sendable {
     var historyChanged = false
@@ -95,11 +109,16 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
     private var turnAwaitingAnswer = false
     /// The open turn was started by a typed question (never candidate speech).
     private var turnTypedQuestion: String?
+    /// The kind of manual input that opened the current turn, kept after the
+    /// provider's echo clears `pending`.
+    private var turnManualKind: ManualInputKind?
+    /// Answer text has started but its completion event has not arrived.
+    private var answerIncomplete = false
     private var speechStartedAt: Date?
     private var lastTranscriptAt: Date?
     private var pending: Pending?
     /// A heard question whose answer was lost to a dropped connection.
-    private var interruptedTurn: String?
+    private var interruptedTurn: InterruptedTurn?
     private var retriedTurn: String?
 
     private struct Pending: Equatable, Sendable {
@@ -167,6 +186,7 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
         }
         beginResponse(at: now, question: question)
         turnTypedQuestion = kind == .question ? text : nil
+        turnManualKind = kind
         return update
     }
 
@@ -183,6 +203,7 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
         isThinking = false
         turnAwaitingAnswer = false
         turnTypedQuestion = nil
+        turnManualKind = nil
         responseStartedAt = nil
         return update
     }
@@ -213,15 +234,26 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
             interruptedTurn = nil
             append(InterviewMessage(role: .user, content: text, timestamp: now))
             let question: String
+            let heard: String
             if continuesOpenQuestion(at: now), (turnQuestion.count + text.count) < Self.maximumQuestionCharacters {
                 question = turnQuestion + " " + text
+                heard = question
+            } else if awaitingFirstAnswer, turnTypedQuestion == nil, !turnQuestion.isEmpty,
+                      let previous = lastTranscriptAt, now.timeIntervalSince(previous) <= Self.fillerWindow,
+                      Self.isShortFiller(text) {
+                // "Sure, great question" after a pause: the answer that follows
+                // still belongs to the question before it.
+                question = turnQuestion
+                heard = text
             } else {
                 question = text
+                heard = text
             }
-            latestHeard = question
+            latestHeard = heard
             lastTranscriptAt = now
             beginResponse(at: now, question: question)
             turnTypedQuestion = nil
+            turnManualKind = nil
             update.historyChanged = true
             update.needsCheckpoint = true
 
@@ -238,8 +270,8 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
             guard !text.isEmpty else { return update }
             if suppressingResponse { return update }
             if currentAnswerID == nil, ListeningMarker.matches(text) {
-                if pending?.kind == .followUp || pending?.kind == .control {
-                    update.rejectedKind = pending?.kind
+                if let kind = turnManualKind ?? pending?.kind, kind == .followUp || kind == .control {
+                    update.rejectedKind = kind
                 } else if let typed = turnTypedQuestion {
                     update.unansweredTypedQuestion = typed
                 }
@@ -247,6 +279,7 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
                 suppressingResponse = true
                 turnAwaitingAnswer = false
                 turnTypedQuestion = nil
+                turnManualKind = nil
                 isThinking = false
                 responseStartedAt = nil
                 pending = nil
@@ -259,7 +292,9 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
             pending = nil
             turnAwaitingAnswer = false
             turnTypedQuestion = nil
+            turnManualKind = nil
             interruptedTurn = nil
+            answerIncomplete = true
             if currentAnswerID == nil {
                 if let start = responseStartedAt {
                     let measured = max(0, now.timeIntervalSince(start) * 1_000)
@@ -290,12 +325,13 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
 
         case .responseFinished:
             isThinking = false
+            answerIncomplete = false
             responseStartedAt = nil
             update.needsCheckpoint = currentAnswerID != nil
 
         case .inputRejected:
+            update.rejectedKind = turnManualKind ?? pending?.kind
             if let pending {
-                update.rejectedKind = pending.kind
                 if pending.kind.isVisible { update.rejectedInput = Self.visibleText(of: pending, in: messages) }
                 if let id = pending.messageID, let index = messages.lastIndex(where: { $0.id == id }) {
                     messages.remove(at: index)
@@ -306,6 +342,7 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
             pending = nil
             turnAwaitingAnswer = false
             turnTypedQuestion = nil
+            turnManualKind = nil
             isThinking = false
             responseStartedAt = nil
 
@@ -315,12 +352,15 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
         return update
     }
 
-    /// The response stalled or ended without a completion event. Clear the
-    /// spinner without discarding text; the connection layer handles recovery.
-    mutating func responseTimedOut() {
+    /// The response stalled or ended without a completion event. Clears the
+    /// spinner without discarding text. Returns true when no answer text had
+    /// arrived for the turn, which stays open so a reconnect can retry it and
+    /// the owner can offer "Answer last question".
+    @discardableResult
+    mutating func responseTimedOut() -> Bool {
         isThinking = false
         responseStartedAt = nil
-        turnAwaitingAnswer = false
+        return awaitingFirstAnswer
     }
 
     /// Speech began but no transcript followed (noise, a muted mic, a false
@@ -330,12 +370,15 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
     }
 
     /// The connection is being replaced. Nothing in flight will complete.
-    /// A heard question that had not been answered is remembered so the owner
-    /// can ask for it once on the next connection.
+    /// A heard question that had no answer, or whose answer stopped partway,
+    /// is remembered so the owner can ask for it once on the next connection.
     mutating func connectionInterrupted() {
-        if turnAwaitingAnswer, currentAnswerID == nil, !suppressingResponse, !turnQuestion.isEmpty,
-           retriedTurn != turnQuestion {
-            interruptedTurn = turnQuestion
+        if !turnQuestion.isEmpty, retriedTurn != turnQuestion, !suppressingResponse {
+            if awaitingFirstAnswer {
+                interruptedTurn = .unanswered(turnQuestion)
+            } else if currentAnswerID != nil, answerIncomplete {
+                interruptedTurn = .cutOff(turnQuestion)
+            }
         }
         isThinking = false
         userIsSpeaking = false
@@ -343,15 +386,21 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
         currentAnswerID = nil
         suppressingResponse = false
         turnAwaitingAnswer = false
+        answerIncomplete = false
         pending = nil
     }
 
-    /// Returns the interrupted question once, if it should be retried now.
-    mutating func takeInterruptedTurn() -> String? {
+    /// Returns the interrupted turn once, if it should be retried now.
+    mutating func takeInterruptedTurn() -> InterruptedTurn? {
         guard let turn = interruptedTurn, canSendManualInput else { return nil }
         interruptedTurn = nil
-        retriedTurn = turn
+        retriedTurn = turn.question
         return turn
+    }
+
+    /// Forgets an interrupted turn without retrying it (a deliberate pause).
+    mutating func discardInterruptedTurn() {
+        interruptedTurn = nil
     }
 
     // MARK: Private
@@ -363,8 +412,34 @@ nonisolated struct LiveTranscript: Equatable, Sendable {
         return resumedAt.timeIntervalSince(previous) <= Self.questionContinuationWindow
     }
 
+    /// A turn is open and neither answer text nor the marker has arrived.
+    private var awaitingFirstAnswer: Bool {
+        turnAwaitingAnswer && currentAnswerID == nil && !suppressingResponse
+    }
+
+    /// Filler that follows a question this soon keeps the question's label.
+    static let fillerWindow: TimeInterval = 10
+    private static let fillerWords: Set<String> = [
+        "sure", "great", "good", "question", "yeah", "yes", "ok", "okay", "um", "uh", "so", "right", "let", "me",
+        "think", "thats", "that's", "interesting", "thanks", "thank", "you", "hmm", "well", "absolutely", "of",
+        "course", "a", "an", "the", "really", "nice", "oh", "alright", "got", "it", "cool"
+    ]
+
+    /// Short acknowledgements such as "Sure, great question." A short real
+    /// question ("Tell me about yourself.") is not filler.
+    static func isShortFiller(_ text: String) -> Bool {
+        guard text.count < 60, !text.contains("?") else { return false }
+        let words = text.lowercased()
+            .split(whereSeparator: { !$0.isLetter && $0 != "'" })
+            .map(String.init)
+        guard (1...6).contains(words.count) else { return false }
+        let filler = words.filter { fillerWords.contains($0) }.count
+        return Double(filler) / Double(words.count) >= 0.8
+    }
+
     private mutating func beginResponse(at now: Date, question: String) {
         currentAnswerID = nil
+        answerIncomplete = false
         suppressingResponse = false
         turnAwaitingAnswer = true
         turnQuestion = question

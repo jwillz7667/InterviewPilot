@@ -92,9 +92,13 @@ final class AudioCaptureService {
     @ObservationIgnored private var healthySince: ContinuousClock.Instant?
     @ObservationIgnored private var lastDropReport: ContinuousClock.Instant?
     @ObservationIgnored private var tapInstalled = false
-    /// Set when the sink node failed to start or never delivered audio. The
-    /// input tap is used instead until the next `startCapture()`.
-    @ObservationIgnored private var sinkNodeUnusable = false
+    /// Times the sink node failed to start or never delivered audio while the
+    /// input tap then worked. One failure can be a transient route change, so
+    /// the sink is abandoned (for the tap) only after the second, until the
+    /// next `startCapture()`.
+    @ObservationIgnored private var sinkNodeFailures = 0
+    private static let maximumSinkNodeFailures = 2
+    private var sinkNodeUnusable: Bool { sinkNodeFailures >= Self.maximumSinkNodeFailures }
     @ObservationIgnored private var inputUID = ""
     @ObservationIgnored private var captureGeneration = UUID()
     private var wantsCapture = false
@@ -157,7 +161,7 @@ final class AudioCaptureService {
         cancelPendingAttempts()
         restartTimes.removeAll()
         retryAttempt = 0
-        sinkNodeUnusable = false
+        sinkNodeFailures = 0
         do {
             try startEngine()
         } catch {
@@ -235,8 +239,8 @@ final class AudioCaptureService {
                 return
             } catch {
                 try startGraph(useSinkNode: false)
-                // The tap works where the sink node did not; keep using it.
-                sinkNodeUnusable = true
+                // The tap works where the sink node did not.
+                sinkNodeFailures += 1
                 return
             }
         }
@@ -322,8 +326,8 @@ final class AudioCaptureService {
                     self.retryAttempt = 0
                 }
                 if processor.timeSinceLastCommit > Self.stallTimeout {
-                    // A sink node that never delivered audio is not used again.
-                    if self.sinkNode != nil, !processor.hasReceivedAudio { self.sinkNodeUnusable = true }
+                    // A sink node that never delivered audio counts toward giving it up.
+                    if self.sinkNode != nil, !processor.hasReceivedAudio { self.sinkNodeFailures += 1 }
                     self.restart(.stalled)
                     return
                 }

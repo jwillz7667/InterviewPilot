@@ -83,7 +83,7 @@ final class DeepgramAgentService {
     /// Keep audio captured between connections and deliver it to the next one.
     private var retainAudioOnReady = false
     /// Audio to send before the queue once the next connection is ready.
-    private var replayOnReady: (audio: Data, capturedAt: ContinuousClock.Instant)?
+    private var replayOnReady: (audio: Data, capturedAt: ContinuousClock.Instant, trimmed: Bool)?
     private var outageStartedAt: ContinuousClock.Instant?
     private var hasBeenReady = false
     private var consecutiveTurnFailures = 0
@@ -100,9 +100,14 @@ final class DeepgramAgentService {
     private var lastPing = ContinuousClock.now
     private var lastProviderEvent = ContinuousClock.now
     private var lastGapReport: ContinuousClock.Instant?
-    private var pingPendingSince: ContinuousClock.Instant?
+    private var pingDeadline: ContinuousClock.Instant?
     private var readySince = ContinuousClock.now
     private var providerRequestedRenewal = false
+
+    /// The provider reported speech that has not reached a transcript yet.
+    var isUserSpeaking: Bool { state == .ready && userSpeaking }
+    /// When the microphone last sent audio loud enough to be speech.
+    var lastLoudAudioAt: ContinuousClock.Instant? { lastLoudAudio }
 
     /// Microphone level above which audio counts as possible speech.
     static let speechLevelThreshold: Float = 0.01
@@ -142,6 +147,7 @@ final class DeepgramAgentService {
         replayOnReady = nil
         active = true
         pathMonitor.onChange = { [weak self] satisfied in self?.networkChanged(satisfied) }
+        pathMonitor.onRouteChange = { [weak self] in self?.routeChanged() }
         pathMonitor.start()
         state = .connecting
         openConnection()
@@ -154,6 +160,7 @@ final class DeepgramAgentService {
         reconnectTask = nil
         closeConnection(retainAudio: false)
         pathMonitor.onChange = nil
+        pathMonitor.onRouteChange = nil
         pathMonitor.stop()
         apiKey = ""
         history = []
@@ -227,7 +234,7 @@ final class DeepgramAgentService {
         responseInProgress = false
         pendingAnswerSince = nil
         audioSendStarted = nil
-        pingPendingSince = nil
+        pingDeadline = nil
         providerRequestedRenewal = false
 
         var request = URLRequest(url: DeepgramProtocol.endpoint)
@@ -347,12 +354,14 @@ final class DeepgramAgentService {
         lastPing = .now
         renewalPolicy.reset(seededCharacters: DeepgramProtocol.contextPlan(history).messages.reduce(0) { $0 + $1.content.count })
         var preface = Data()
+        var reportGap = false
         if let replay = replayOnReady {
             if replay.capturedAt.duration(to: .now) <= timing.maximumReplayAge {
                 preface = replay.audio
+                reportGap = replay.trimmed
             } else {
                 // Too old to belong to the current question: tell the user instead.
-                reportAudioGap(force: true)
+                reportGap = true
             }
         }
         replayOnReady = nil
@@ -363,6 +372,8 @@ final class DeepgramAgentService {
         retainAudioOnReady = false
         hasBeenReady = true
         state = .ready
+        // After the state change, so the owner's "Reconnected" notice cannot hide it.
+        if reportGap { reportAudioGap(force: true) }
     }
 
     /// Deepgram rejected the standard Settings during the handshake. Retry at
@@ -380,7 +391,13 @@ final class DeepgramAgentService {
     // MARK: Network reachability
 
     private func networkChanged(_ satisfied: Bool) {
-        guard active, satisfied else { return }
+        guard active else { return }
+        guard satisfied else {
+            // The route went away while connected: check the socket now instead
+            // of waiting for the next scheduled ping.
+            if state == .ready, let transport { probeHeartbeat(transport: transport, generation: generation, deadline: .seconds(2)) }
+            return
+        }
         switch state {
         case .waitingForNetwork, .reconnecting:
             // A route is back: reconnect now instead of waiting out the backoff.
@@ -392,6 +409,12 @@ final class DeepgramAgentService {
         default:
             break
         }
+    }
+
+    /// A handover can strand the socket on the old interface; verify it now.
+    private func routeChanged() {
+        guard active, state == .ready, let transport else { return }
+        probeHeartbeat(transport: transport, generation: generation, deadline: .seconds(3))
     }
 
     // MARK: Audio
@@ -423,6 +446,12 @@ final class DeepgramAgentService {
 
     /// Sends one audio batch and records it for possible replay.
     private func send(_ pcm: Data, transport: AgentTransport, generation current: UInt64) async -> Bool {
+        let isSpeech = DeepgramProtocol.rms(ofPCM16: pcm) > Self.speechLevelThreshold
+        // Recorded before the send: a batch in flight when the socket dies must
+        // be replayable too. Replaying audio the provider did receive is harmless
+        // because the replacement connection starts a fresh transcript.
+        sentAudio.append(pcm, isSpeech: isSpeech)
+        if isSpeech { lastLoudAudio = .now }
         audioSendStarted = .now
         do {
             try await transport.send(.data(pcm))
@@ -431,11 +460,8 @@ final class DeepgramAgentService {
             return false
         }
         guard isCurrent(current) else { return false }
-        let now = ContinuousClock.now
         audioSendStarted = nil
-        lastAudioSent = now
-        sentAudio.append(pcm)
-        if DeepgramProtocol.rms(ofPCM16: pcm) > Self.speechLevelThreshold { lastLoudAudio = now }
+        lastAudioSent = .now
         return true
     }
 
@@ -468,7 +494,7 @@ final class DeepgramAgentService {
             fail(DeepgramProtocol.failure(code: "AUDIO_SEND_TIMEOUT"), generation: current)
             return
         }
-        if let started = pingPendingSince, started.duration(to: now) > timing.heartbeatTimeout {
+        if let deadline = pingDeadline, now > deadline {
             fail(DeepgramProtocol.failure(code: "HEARTBEAT_TIMEOUT"), generation: current)
             return
         }
@@ -495,17 +521,25 @@ final class DeepgramAgentService {
                 catch { self?.connectionFailed(error, transport: transport, generation: current) }
             }
         }
-        if pingPendingSince == nil, lastPing.duration(to: now) >= timing.pingInterval {
-            pingPendingSince = now
-            lastPing = now
-            transport.sendPing { [weak self, transport] error in
-                Task { @MainActor [weak self] in
-                    guard let self, self.isCurrent(current) else { return }
-                    if let error {
-                        self.connectionFailed(error, transport: transport, generation: current)
-                    } else {
-                        self.pingPendingSince = nil
-                    }
+        if pingDeadline == nil, lastPing.duration(to: now) >= timing.pingInterval {
+            probeHeartbeat(transport: transport, generation: current, deadline: timing.heartbeatTimeout)
+        }
+    }
+
+    /// Sends a ping; the watchdog fails the connection if no pong arrives in time.
+    private func probeHeartbeat(transport: AgentTransport, generation current: UInt64, deadline: Duration) {
+        let now = ContinuousClock.now
+        let target = now.advanced(by: deadline)
+        if let existing = pingDeadline, existing <= target { return }
+        pingDeadline = target
+        lastPing = now
+        transport.sendPing { [weak self, transport] error in
+            Task { @MainActor [weak self] in
+                guard let self, self.isCurrent(current) else { return }
+                if let error {
+                    self.connectionFailed(error, transport: transport, generation: current)
+                } else {
+                    self.pingDeadline = nil
                 }
             }
         }
@@ -531,7 +565,7 @@ final class DeepgramAgentService {
     /// speech that starts during the switch is not clipped.
     private func renewConnection(generation current: UInt64) {
         guard isCurrent(current) else { return }
-        replayOnReady = (sentAudio.tail(bytes: Self.renewalPreRollBytes), .now)
+        replayOnReady = (sentAudio.tail(bytes: Self.renewalPreRollBytes), .now, false)
         generation &+= 1
         closeConnection(retainAudio: true)
         retainAudioOnReady = true
@@ -555,8 +589,11 @@ final class DeepgramAgentService {
         let now = ContinuousClock.now
         // An unfinished question was heard by the dropped connection: keep that
         // audio so the replacement hears the whole question.
-        if state == .ready, !atTurnBoundary || userSpeaking, !sentAudio.sinceTurnBoundary.isEmpty {
-            replayOnReady = (sentAudio.sinceTurnBoundary, now)
+        // The microphone's own level counts too: a silently dead socket never
+        // reports the speech it swallowed.
+        if state == .ready, !atTurnBoundary || userSpeaking || sentAudio.containsSpeech,
+           !sentAudio.sinceTurnBoundary.isEmpty {
+            replayOnReady = (sentAudio.sinceTurnBoundary, now, sentAudio.trimmed)
         }
         sentAudio.markTurnBoundary()
         generation &+= 1 // Invalidates every callback from the retired socket.
@@ -587,6 +624,7 @@ final class DeepgramAgentService {
             replayOnReady = nil
             audioQueue.stop()
             pathMonitor.onChange = nil
+            pathMonitor.onRouteChange = nil
             pathMonitor.stop()
             let suffix = failure.canRetry ? " Automatic retries stopped. Check the connection and tap Resume." : ""
             state = .failed(message + suffix)
@@ -635,7 +673,7 @@ final class DeepgramAgentService {
         transport?.close()
         transport = nil
         audioSendStarted = nil
-        pingPendingSince = nil
+        pingDeadline = nil
         pendingAnswerSince = nil
     }
 

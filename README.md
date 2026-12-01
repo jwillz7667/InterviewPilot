@@ -55,8 +55,8 @@ One microphone hears both you and the interviewer. In assist mode the model deci
 Sessions are built to run unattended for a full interview:
 
 - Network drops reconnect automatically with backoff capped at five seconds and no attempt limit. While the phone is offline the app waits and reconnects the moment the network returns. Only a continuous outage of ten minutes ends the session.
-- Audio of a question that a dropped connection heard but never transcribed is re-sent to the new connection, and a question that was heard but not answered before a drop is retried once.
-- A short network stall drops the oldest queued audio instead of disconnecting. A dead link is detected within about eleven seconds.
+- Audio of a question that a dropped connection heard but never transcribed is re-sent to the new connection. A question that was heard but not answered before a drop is retried once, and an answer cut off by a drop is written again for the same question.
+- A short network stall drops the oldest queued audio instead of disconnecting. A dead link is detected within about eleven seconds, or within two to three seconds when the phone loses the network or switches between Wi-Fi and cellular.
 - Deepgram sessions last up to two hours. The app renews the connection at a quiet turn boundary before that limit (or if its context grows very large), re-seeding the conversation and a summary of older turns, so answers keep their context.
 - Microphone route changes, audio engine resets, stalls and interruptions such as a declined call restart capture automatically, with backoff if the hardware keeps failing. The built-in microphone is preferred unless **Use external microphone** is on in Settings.
 - With the microphone on, the session keeps running when the screen locks or you switch apps (background audio). A text-only session pauses in the background and resumes when you return.

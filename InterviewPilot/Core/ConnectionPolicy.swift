@@ -67,29 +67,39 @@ nonisolated struct RenewalPolicy: Equatable, Sendable {
 /// connection that received it is replaced before transcribing it.
 ///
 /// - `sinceTurnBoundary`: audio since the provider last confirmed a user turn,
-///   capped at eight seconds. After an unexpected drop this holds the part of
-///   an unfinished question that the old connection heard but never answered.
-/// - `tail(bytes:)`: the newest audio, used as pre-roll on a planned renewal
-///   in case speech started just before the switch.
+///   capped at twenty seconds (enough for a question in progress plus the
+///   time a silently dead socket takes to detect). After an unexpected drop
+///   this holds the part of an unfinished question that the old connection
+///   heard but never answered.
+/// - `containsSpeech`: the microphone heard speech in that audio, even if the
+///   provider never reported it (a dead socket delivers no events).
+/// - `tail(bytes:)`: the newest audio, used as pre-roll on a planned renewal.
 nonisolated struct SentAudioHistory: Equatable, Sendable {
-    /// Eight seconds of 16 kHz mono PCM16.
-    static let maximumBytes = 256_000
+    /// Twenty seconds of 16 kHz mono PCM16.
+    static let maximumBytes = 640_000
 
     private(set) var sinceTurnBoundary = Data()
+    private(set) var containsSpeech = false
+    /// Older audio of the current turn was dropped to stay within the bound.
+    private(set) var trimmed = false
 
-    mutating func append(_ data: Data) {
+    mutating func append(_ data: Data, isSpeech: Bool = false) {
         sinceTurnBoundary.append(data)
+        if isSpeech { containsSpeech = true }
         let overflow = sinceTurnBoundary.count - Self.maximumBytes
         if overflow > 0 {
             // Keep sample alignment when trimming the oldest audio.
             let trim = overflow + (overflow % 2)
             sinceTurnBoundary.removeSubrange(sinceTurnBoundary.startIndex..<(sinceTurnBoundary.startIndex + trim))
+            trimmed = true
         }
     }
 
     /// The provider confirmed a user turn; earlier audio was transcribed.
     mutating func markTurnBoundary() {
         sinceTurnBoundary.removeAll(keepingCapacity: true)
+        containsSpeech = false
+        trimmed = false
     }
 
     func tail(bytes: Int) -> Data {

@@ -9,7 +9,7 @@
 3. A 20-second timeout and every audio hiccup paused the whole session (microphone and connection), waiting for someone to tap Resume.
 4. Locking the screen paused the interview, and the provider connection had no plan for long sessions (growing context, a two-hour hard limit).
 
-**After:** a session is built to run unattended for a full interview. It ignores the candidate's own speech, recovers from drops and offline periods without an attempt limit, keeps audio and context across reconnects, restarts the microphone by itself, and keeps running with the screen locked. The automated suite went from 35 to 121 tests, including scripted simulations of drops, stalls, offline periods, renewals and 60-turn conversations.
+**After:** a session is built to run unattended for a full interview. It ignores the candidate's own speech, recovers from drops and offline periods without an attempt limit, keeps audio and context across reconnects, restarts the microphone by itself, and keeps running with the screen locked. The automated suite went from 35 to 129 tests, including scripted simulations of drops, stalls, offline periods, renewals and 60-turn conversations.
 
 **What could not be verified here:** behavior on a physical iPhone (microphone pickup, interruptions, background audio) and live latency against Deepgram. See [Device checks](#device-checks).
 
@@ -23,7 +23,7 @@
 1. Line-by-line read of the live-session path (connection, audio, session state, prompt, storage).
 2. Verification of every Deepgram field and message against Deepgram's official AsyncAPI specification (developers.deepgram.com was not reachable from the audit environment; its hourly spec mirror was).
 3. Rework, then an independent review by four reviewers over connection, conversation and UI, audio, and storage and imports, each finding re-checked by an adversarial verifier: 51 findings, 50 confirmed, all fixed.
-4. A final independent review of the committed code (audio real-time path and end-to-end scenarios).
+4. A final independent review of the committed code (audio real-time path and end-to-end scenarios of a 90-minute interview, a practice session, storage failures): 12 findings, all fixed (see below).
 5. Tests run in Swift 6.2; app-level files typechecked on Linux with the Xcode target's isolation settings; iOS build in GitHub CI.
 
 ## Root causes and fixes
@@ -45,8 +45,8 @@
 | --- | --- |
 | Three failures per session ended it | No attempt cap: backoff 0.25 s to 5 s, reset after a healthy connection. Offline periods wait for the network (`NWPathMonitor`) without spending attempts. Only a continuous 10-minute outage stops. |
 | 0.5 s audio queue; any overflow reconnected | 3 s queue; overflow drops the oldest audio with a notice. A send stuck for 3 s or a missing pong (5 s ping, 6 s timeout) reconnects. |
-| Audio sent into a dead connection was lost | Up to 8 s of audio since the last confirmed turn is replayed to the replacement. A transcribed question that lost its answer is retried once. |
-| 20 s timeout paused everything | Soft 12 s spinner timeout; the connection watchdog reconnects after 30 s; repeated model failures show an actionable notice and keep retrying. |
+| Audio sent into a dead connection was lost | Up to 20 s of audio since the last confirmed turn is replayed to the replacement whenever the microphone heard speech, even if a silently dead socket never reported it. A Wi-Fi to cellular handover or loss of the network triggers an immediate socket check. A question that lost its answer is retried once, and an answer cut off mid-stream is rewritten for the same question. |
+| 20 s timeout paused everything | Soft 12 s spinner timeout that keeps the question open for retry and offers **Answer last question**; the connection watchdog reconnects after 30 s; repeated model failures show an actionable notice and keep retrying. |
 | Audio issues paused the session; engine reconfiguration silently stopped capture | Capture restarts itself (route change, engine reconfiguration, media reset, stall, interruption end, foreground return) with backoff. Call alerts no longer interrupt capture. |
 | Screen lock paused the interview | With the mic on, the session continues in the background (background audio mode). |
 | Context grew all session; Deepgram closes sessions at 2 hours | Rare renewal (before 100 minutes or at very large context), only at a confirmed quiet turn boundary, with pre-roll audio and the conversation re-seeded (same-role turns merged, older turns summarized). |
@@ -89,10 +89,26 @@ Before relying on a different fallback vendor, check `GET https://agent.deepgram
 
 ## Verification
 
-- `swift test`: 121 tests pass (Swift 6.2). New suites cover `LiveTranscript` (including a 60-turn session), the connection service through a scripted transport (drops, flapping, offline, outage ceiling, replay, stuck sends, missing answers, rate limits, renewals, compatibility fallback, `ForceEndTurn` ordering), Deepgram settings and history planning, prompt construction and sanitizing, storage (migration, dirty tracking, load ordering), and job import (NAT64, hidden content, escaped JSON-LD).
+- `swift test`: 129 tests pass (Swift 6.2, Linux and the macOS CI runner). New suites cover `LiveTranscript` (including a 60-turn session), the connection service through a scripted transport (drops, flapping, offline, outage ceiling, replay, stuck sends, missing answers, rate limits, renewals, compatibility fallback, `ForceEndTurn` ordering), Deepgram settings and history planning, prompt construction and sanitizing, storage (migration, dirty tracking, load ordering), and job import (NAT64, hidden content, escaped JSON-LD).
 - Timing-sensitive tests passed six of six repeated runs on one CPU.
 - App-level code (view model, connection service, storage) typechecked with the Xcode target's isolation settings.
-- iOS simulator build: GitHub CI on this branch.
+- iOS simulator build: GitHub CI on this branch passes with no compiler warnings in app code.
+
+## Final review round
+
+| Finding | Fix |
+| --- | --- |
+| A question whose answer never came was not retried after the 30 s reconnect, because the 12 s spinner timeout closed the turn | The soft timeout keeps the turn open; the reconnect retries it once; **Answer last question** is offered meanwhile. Reconnect notices no longer promise a retry that is not sent. |
+| A silently dead socket swallowed the start of a question, and replay only triggered on provider events | Replay also triggers on the microphone's own speech level; 20 s window; the in-flight batch is recorded before sending; immediate socket check on network loss or handover. |
+| An answer cut off by a drop stayed truncated with no notice | Detected and rewritten for the same question after reconnecting. |
+| The 15 s speech timeout disabled **Answer now** during long questions | It only fires after the microphone has been quiet; **Answer now** also follows the provider's own speaking state. |
+| A quick mute then unmute could leave capture stopped | Only the latest toggle takes effect after the end-of-turn send. |
+| Refused hidden requests (Shorter, Add example, Answer last question) were silent after the provider echo | The request kind is tracked for the whole turn; each refusal gets a specific notice. |
+| Filler starting more than 2 s after a question relabeled the answer | Short filler within 10 s keeps the question's label; short real questions are not treated as filler. |
+| A text-only session backgrounded mid-question lost the question | The automatic background pause keeps it for retry on resume. |
+| Practice mode labeled typed answers as typed questions | The prefix is used in assist mode only. |
+| The stale-audio notice could be hidden by "Reconnected." | It is reported after the reconnected state. |
+| One transient failure switched off the low-latency audio path for the session | The input tap fallback needs two sink-node failures. |
 
 ## Device checks
 

@@ -259,7 +259,7 @@ extension LiveTranscriptTests {
         var transcript = LiveTranscript()
         apply(&transcript, [.userStartedSpeaking, .userTranscript("Why are you leaving?")])
         transcript.connectionInterrupted()
-        XCTAssertEqual(transcript.takeInterruptedTurn(), "Why are you leaving?")
+        XCTAssertEqual(transcript.takeInterruptedTurn(), .unanswered("Why are you leaving?"))
         XCTAssertNil(transcript.takeInterruptedTurn(), "only once")
         _ = transcript.beginManualInput("retry", kind: .control, at: tick())
         apply(&transcript, [.userTranscript("retry"), .assistantText("For growth."), .responseFinished])
@@ -284,6 +284,64 @@ extension LiveTranscriptTests {
         XCTAssertFalse(transcript.canSendManualInput)
         transcript.speechEnded()
         XCTAssertTrue(transcript.canSendManualInput)
+    }
+}
+
+extension LiveTranscriptTests {
+    func testTimedOutQuestionIsStillRetriedAfterADrop() {
+        var transcript = LiveTranscript()
+        apply(&transcript, [.userStartedSpeaking, .userTranscript("Why do you want this job?")])
+        XCTAssertTrue(transcript.responseTimedOut(), "no text arrived")
+        XCTAssertTrue(transcript.canSendManualInput)
+        transcript.connectionInterrupted()
+        XCTAssertEqual(transcript.takeInterruptedTurn(), .unanswered("Why do you want this job?"))
+    }
+
+    func testCutOffAnswerIsRewrittenForTheSameQuestion() {
+        var transcript = LiveTranscript()
+        questionAndAnswer(&transcript, question: "Walk me through a launch.", parts: ["First we scoped it."], finish: false)
+        XCTAssertFalse(transcript.responseTimedOut(), "text had arrived")
+        transcript.connectionInterrupted()
+        XCTAssertEqual(transcript.takeInterruptedTurn(), .cutOff("Walk me through a launch."))
+        _ = transcript.beginManualInput("rewrite", kind: .followUp, at: tick())
+        apply(&transcript, [.assistantText("First we scoped it, then we shipped it."), .responseFinished])
+        XCTAssertEqual(transcript.answeredQuestion, "Walk me through a launch.")
+        XCTAssertEqual(transcript.latestAnswer, "First we scoped it, then we shipped it.")
+    }
+
+    func testFinishedAnswerIsNotRetriedAfterADrop() {
+        var transcript = LiveTranscript()
+        questionAndAnswer(&transcript, question: "Strengths?", parts: ["Clarity."])
+        transcript.connectionInterrupted()
+        XCTAssertNil(transcript.takeInterruptedTurn())
+    }
+
+    func testRejectedHiddenInputIsReportedEvenAfterItsEcho() {
+        var transcript = LiveTranscript()
+        questionAndAnswer(&transcript, question: "Q?", parts: ["A."])
+        _ = transcript.beginManualInput("rewrite it", kind: .followUp, at: tick())
+        apply(&transcript, [.userTranscript("rewrite it")]) // the echo clears pending
+        XCTAssertEqual(transcript.apply(.inputRejected("busy"), at: tick()).rejectedKind, .followUp)
+        _ = transcript.beginManualInput("answer now", kind: .control, at: tick())
+        apply(&transcript, [.userTranscript("answer now")])
+        XCTAssertEqual(transcript.apply(.assistantText(ListeningMarker.token), at: tick()).rejectedKind, .control)
+    }
+
+    func testFillerAfterAPauseKeepsTheQuestionLabel() {
+        var transcript = LiveTranscript()
+        apply(&transcript, [.userStartedSpeaking, .userTranscript("How do you handle conflict?")])
+        clock = clock.addingTimeInterval(3)
+        apply(&transcript, [.userStartedSpeaking, .userTranscript("Sure, great question."), .assistantText("I listen first."), .responseFinished])
+        XCTAssertEqual(transcript.answeredQuestion, "How do you handle conflict?")
+        XCTAssertEqual(transcript.latestHeard, "Sure, great question.")
+    }
+
+    func testShortRealQuestionsAreNotFiller() {
+        XCTAssertTrue(LiveTranscript.isShortFiller("Sure, great question."))
+        XCTAssertTrue(LiveTranscript.isShortFiller("Okay, let me think."))
+        XCTAssertFalse(LiveTranscript.isShortFiller("Tell me about yourself."))
+        XCTAssertFalse(LiveTranscript.isShortFiller("Why?"))
+        XCTAssertFalse(LiveTranscript.isShortFiller("Walk me through your resume please."))
     }
 }
 
@@ -317,9 +375,15 @@ final class ConnectionPolicyTests: XCTestCase {
         history.append(Data(repeating: 1, count: 1_000))
         history.markTurnBoundary()
         XCTAssertTrue(history.sinceTurnBoundary.isEmpty)
-        for byte in 0..<20 { history.append(Data(repeating: UInt8(byte), count: 16_000)) }
+        XCTAssertFalse(history.containsSpeech)
+        for byte in 0..<50 { history.append(Data(repeating: UInt8(byte), count: 16_000), isSpeech: byte == 3) }
         XCTAssertEqual(history.sinceTurnBoundary.count, SentAudioHistory.maximumBytes)
-        XCTAssertEqual(history.sinceTurnBoundary.last, 19, "the newest audio is kept")
+        XCTAssertEqual(history.sinceTurnBoundary.last, 49, "the newest audio is kept")
+        XCTAssertTrue(history.trimmed)
+        XCTAssertTrue(history.containsSpeech)
         XCTAssertEqual(history.tail(bytes: 3).count, 2, "tails stay sample aligned")
+        history.markTurnBoundary()
+        XCTAssertFalse(history.trimmed)
+        XCTAssertFalse(history.containsSpeech)
     }
 }

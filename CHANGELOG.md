@@ -9,8 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 ### Fixed
 - Assist mode no longer treats the candidate's own spoken answer as a new question. The model answers the interviewer's most recent unanswered question (even when filler such as "great question" follows) and otherwise returns a hidden `[[LISTENING]]` marker; the last suggestion stays on screen.
 - Sessions no longer end after a few network blips. Retryable failures have no attempt cap (backoff up to 5 s), wait for the network while offline, and stop only after a continuous 10-minute outage.
-- Audio sent into a connection that dropped is replayed to the replacement, and a question that lost its answer to a drop is retried once.
-- A short network stall no longer tears the connection down; a dead link is detected within about 11 s.
+- Audio sent into a connection that dropped is replayed to the replacement (also when a silently dead socket never reported the speech), a question that lost its answer to a drop is retried once, and an answer cut off by a drop is rewritten for the same question.
+- A short network stall no longer tears the connection down; a dead link is detected within about 11 s, or 2 to 3 s after losing the network or a Wi-Fi to cellular handover.
 - A slow answer no longer pauses the whole session; repeated model failures show an actionable notice and keep retrying.
 - Audio capture restarts itself after route changes, engine reconfiguration, media-services resets, stalls and interruptions, with backoff, and on return to the foreground. Ignored call alerts no longer interrupt capture.
 - With the microphone on, locking the screen or switching apps no longer pauses the interview.

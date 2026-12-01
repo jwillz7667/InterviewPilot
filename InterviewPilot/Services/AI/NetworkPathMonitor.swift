@@ -10,6 +10,9 @@ protocol NetworkPathMonitoring: AnyObject {
     var isSatisfied: Bool { get }
     /// Called on the main actor when reachability changes.
     var onChange: ((Bool) -> Void)? { get set }
+    /// Called on the main actor when the route changes while still reachable,
+    /// for example a handover from Wi-Fi to cellular that can strand a socket.
+    var onRouteChange: (() -> Void)? { get set }
     func start()
     func stop()
 }
@@ -19,14 +22,17 @@ protocol NetworkPathMonitoring: AnyObject {
 final class SystemNetworkPathMonitor: NetworkPathMonitoring {
     private(set) var isSatisfied = true
     var onChange: ((Bool) -> Void)?
+    var onRouteChange: (() -> Void)?
     private var monitor: NWPathMonitor?
+    private var routeSignature = ""
 
     func start() {
         guard monitor == nil else { return }
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
-            Task { @MainActor [weak self] in self?.update(satisfied) }
+            let signature = path.availableInterfaces.map { "\($0.type)-\($0.name)" }.joined(separator: ",")
+            Task { @MainActor [weak self] in self?.update(satisfied, signature: signature) }
         }
         monitor.start(queue: DispatchQueue(label: "InterviewPilot.network-path", qos: .utility))
         self.monitor = monitor
@@ -36,12 +42,19 @@ final class SystemNetworkPathMonitor: NetworkPathMonitoring {
         monitor?.cancel()
         monitor = nil
         isSatisfied = true
+        routeSignature = ""
     }
 
-    private func update(_ satisfied: Bool) {
-        guard monitor != nil, satisfied != isSatisfied else { return }
-        isSatisfied = satisfied
-        onChange?(satisfied)
+    private func update(_ satisfied: Bool, signature: String) {
+        guard monitor != nil else { return }
+        let routeChanged = !routeSignature.isEmpty && signature != routeSignature
+        routeSignature = signature
+        if satisfied != isSatisfied {
+            isSatisfied = satisfied
+            onChange?(satisfied)
+        } else if satisfied, routeChanged {
+            onRouteChange?()
+        }
     }
 
     isolated deinit { monitor?.cancel() }
@@ -52,6 +65,7 @@ final class SystemNetworkPathMonitor: NetworkPathMonitoring {
 final class SystemNetworkPathMonitor: NetworkPathMonitoring {
     let isSatisfied = true
     var onChange: ((Bool) -> Void)?
+    var onRouteChange: (() -> Void)?
     func start() {}
     func stop() {}
 }

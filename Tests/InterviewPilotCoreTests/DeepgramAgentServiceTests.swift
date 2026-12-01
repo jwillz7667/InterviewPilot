@@ -70,6 +70,7 @@ final class FakePathMonitor: NetworkPathMonitoring {
         didSet { if isSatisfied != oldValue { onChange?(isSatisfied) } }
     }
     var onChange: ((Bool) -> Void)?
+    var onRouteChange: (() -> Void)?
     func start() {}
     func stop() {}
 }
@@ -91,6 +92,8 @@ final class DeepgramAgentServiceTests: XCTestCase {
         var states: [AgentConnectionState] = []
         var events: [AgentEvent] = []
         var gaps = 0
+        /// Ordered record of state changes and gap reports.
+        var log: [String] = []
         let path = FakePathMonitor()
         var configure: (FakeTransport) -> Void = { _ in }
         let timing: AgentServiceTiming
@@ -102,9 +105,9 @@ final class DeepgramAgentServiceTests: XCTestCase {
                 self.transports.append(transport)
                 return transport
             }
-            service.onStateChange = { [unowned self] in self.states.append($0) }
+            service.onStateChange = { [unowned self] in self.states.append($0); self.log.append("state:\($0)") }
             service.onEvent = { [unowned self] in self.events.append($0) }
-            service.onAudioGap = { [unowned self] in self.gaps += 1 }
+            service.onAudioGap = { [unowned self] in self.gaps += 1; self.log.append("gap") }
             return service
         }()
         var latest: FakeTransport { transports[transports.count - 1] }
@@ -491,6 +494,41 @@ final class DeepgramAgentServiceTests: XCTestCase {
         let lastAudioIndex = try XCTUnwrap(transport.sent.lastIndex { if case .data(let d) = $0 { return d.suffix(640) == last } else { return false } })
         let endIndex = try XCTUnwrap(transport.sent.lastIndex(of: .text(DeepgramProtocol.forceEndTurn)))
         XCTAssertLessThan(lastAudioIndex, endIndex, "the question's last words must precede ForceEndTurn")
+        harness.service.stop()
+    }
+
+    @MainActor
+    func testSilentlyDeadSocketStillReplaysLoudAudio() async {
+        let harness = Harness()
+        harness.connect()
+        await waitUntil { harness.service.state == .ready }
+        let first = harness.latest
+        // Speech the dead socket never reported: no UserStartedSpeaking.
+        for _ in 0..<5 { harness.service.sendAudio(Self.loudFrame) }
+        await waitUntil { first.sentAudioBytes.count >= 5 * Self.loudFrame.count }
+        first.drop()
+        await waitUntil { harness.transports.count == 2 && harness.service.state == .ready }
+        await waitUntil { harness.latest.sentAudioBytes.range(of: Self.loudFrame) != nil }
+        harness.service.stop()
+    }
+
+    @MainActor
+    func testStaleReplayGapIsReportedAfterReconnecting() async {
+        var timing = Self.fast
+        timing.maximumReplayAge = .milliseconds(1)
+        timing.retryDelayScale = 0.2 // first retry after about 50 ms, longer than the replay age
+        let harness = Harness(timing: timing)
+        harness.connect()
+        await waitUntil { harness.service.state == .ready }
+        harness.latest.deliver(#"{"type":"UserStartedSpeaking"}"#)
+        harness.service.sendAudio(Self.loudFrame)
+        await waitUntil { !harness.latest.sentAudio.isEmpty }
+        harness.latest.drop()
+        await waitUntil { harness.transports.count == 2 && harness.service.state == .ready }
+        await waitUntil { harness.log.last == "gap" }
+        let lastReady = harness.log.lastIndex(of: "state:ready") ?? -1
+        let lastGap = harness.log.lastIndex(of: "gap") ?? -1
+        XCTAssertGreaterThan(lastGap, lastReady, "the gap notice must come after the reconnected state")
         harness.service.stop()
     }
 }

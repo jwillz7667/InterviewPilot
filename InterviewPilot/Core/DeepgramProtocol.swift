@@ -373,9 +373,9 @@ nonisolated enum DeepgramProtocol {
             return .init(message: "The microphone audio format was rejected. Stop and restart the session.", canRetry: false)
         case "FAILED_TO_THINK":
             // Usually a transient model outage; a fresh connection often works.
-            return .init(message: "Deepgram could not generate that answer. Reconnecting and retrying the question.", canRetry: true, isTurnFailure: true)
+            return .init(message: "Deepgram could not generate that answer. Reconnecting.", canRetry: true, isTurnFailure: true)
         case "NO_ANSWER":
-            return .init(message: "Deepgram did not return an answer. Reconnecting and retrying the question.", canRetry: true, isTurnFailure: true)
+            return .init(message: "Deepgram did not return an answer. Reconnecting.", canRetry: true, isTurnFailure: true)
         case "MAXIMUM_SESSION_LENGTH_REACHED":
             return .init(message: "Deepgram's session limit was reached. Reconnecting with your interview context.", canRetry: true)
         case "CONNECT_TIMEOUT":
